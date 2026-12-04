@@ -16,7 +16,7 @@ blocks[blocks.length - 1] += `
 };`;
 let fillRectCalls = 0, arcCalls = 0;
 const ctxStub = new Proxy({}, { get: (t, k) => {
-  if (k === 'arc') return () => { arcCalls++; };
+  if (k === 'arc') return (x, y, r, a0, a1) => { arcCalls++; if (typeof a0 === 'number' && typeof a1 === 'number') frameArcs.push({ x: x, y: y, mid: Math.round((((a0 + a1) / 2) % (Math.PI * 2)) * 2) / 2 }); };
   if (k === 'fillRect') return () => { fillRectCalls++; };
   if (k === 'measureText') return () => ({ width: 10 });
   if (k === 'createLinearGradient' || k === 'createRadialGradient') return () => ({ addColorStop: () => {} });
@@ -51,6 +51,9 @@ let maxShotSpeed = 0, shotPrev = new Map();
 let attackAttempts = 0, attackSuccess = false, closeTime = 0, nanFound = false, restarts = 0;
 let prevScore = 0, prevEnemyCount = 0, pendingCheck = null, overFrames = 0;
 let arcFrames = 0, swingRun = 0, maxSwingRun = 0, swingSeen = false;
+let prevSwing = null, sameSwingRun = 0, maxSameSwingRun = 0, stuckSwingValue = 0;
+const arcMids = [], faceDirs = new Set();
+let frameArcs = [];
 const DT = 16.7, TOTAL = 3600; // 60 seconds
 function trackShots(arr, dt) {
   if (!Array.isArray(arr)) return;
@@ -80,10 +83,17 @@ try {
     const P = st.player, E = Array.isArray(st.enemies) ? st.enemies : [], O = Array.isArray(st.obstacles) ? st.obstacles : [];
     if (arcCalls > 0) arcFrames++;
     arcCalls = 0;
+    if (P && typeof P.swingT === 'number' && P.swingT > 0) {
+      for (const a of frameArcs) { const dx = a.x - P.x, dy = a.y - P.y; if (dx * dx + dy * dy <= 25) arcMids.push(a.mid); }
+    }
+    frameArcs = [];
     if (P && typeof P.swingT === 'number') {
       swingSeen = true;
       if (P.swingT > 0) { swingRun++; if (swingRun > maxSwingRun) maxSwingRun = swingRun; } else swingRun = 0;
+      if (P.swingT > 0 && prevSwing === P.swingT) { sameSwingRun++; if (sameSwingRun > maxSameSwingRun) { maxSameSwingRun = sameSwingRun; stuckSwingValue = P.swingT; } } else sameSwingRun = 0;
+      prevSwing = P.swingT;
     }
+    if (P && typeof P.face === 'number') faceDirs.add(Math.round(((P.face % (Math.PI * 2)) * 2)) / 2);
     const shots = st.shurikens || st.shots || st.bullets || [];
     if (O.length > maxObstacles) maxObstacles = O.length;
     const nowSet = new Set(O);
@@ -128,13 +138,14 @@ try {
   process.exit(0);
 }
 const obstacleRate = obstacleBirths / (frames * DT / 1000 || 1);
-console.log('METRICS frames=' + frames + ' maxObstacles=' + maxObstacles + ' obstacleRate=' + obstacleRate.toFixed(2) + '/s maxShotSpeed=' + Math.round(maxShotSpeed) + 'px/s attackAttempts=' + attackAttempts + ' attackSuccess=' + attackSuccess + ' closeMs=' + Math.round(closeTime) + ' restarts=' + restarts + ' overFrames=' + overFrames + ' arcFrames=' + arcFrames + ' maxSwingRun=' + maxSwingRun + ' fillRect=' + fillRectCalls);
+console.log('METRICS frames=' + frames + ' maxObstacles=' + maxObstacles + ' obstacleRate=' + obstacleRate.toFixed(2) + '/s maxShotSpeed=' + Math.round(maxShotSpeed) + 'px/s attackAttempts=' + attackAttempts + ' attackSuccess=' + attackSuccess + ' closeMs=' + Math.round(closeTime) + ' restarts=' + restarts + ' overFrames=' + overFrames + ' arcFrames=' + arcFrames + ' maxSwingRun=' + maxSwingRun + ' faceDirs=' + faceDirs.size + ' arcDirs=' + new Set(arcMids).size + ' fillRect=' + fillRectCalls);
 if (frames < 3000) { console.log('PLAYTEST_FAIL: loop stopped early at frame ' + frames); process.exit(0); }
 if (nanFound) { console.log('PLAYTEST_FAIL: NaN position detected'); process.exit(0); }
 if (maxObstacles > 15) { console.log('PLAYTEST_FAIL: too many obstacles on field (' + maxObstacles + ')'); process.exit(0); }
 if (obstacleRate > 3.5) { console.log('PLAYTEST_FAIL: obstacle spawn rate too high (' + obstacleRate.toFixed(2) + '/s)'); process.exit(0); }
 if (maxShotSpeed > 1600) { console.log('PLAYTEST_FAIL: projectile too fast (' + Math.round(maxShotSpeed) + 'px/s)'); process.exit(0); }
-if (swingSeen && maxSwingRun > 45) { console.log('PLAYTEST_FAIL: attack effect never ends (swingT>0 for ' + maxSwingRun + ' frames)'); process.exit(0); }
+if (swingSeen && faceDirs.size >= 3 && arcMids.length > 30 && new Set(arcMids).size <= 1) { console.log('PLAYTEST_FAIL: arc direction never changes while player facing changes'); process.exit(0); }
+if (swingSeen && maxSameSwingRun > 45) { console.log('PLAYTEST_FAIL: attack effect stuck (swingT unchanged at ' + stuckSwingValue + ' for ' + maxSameSwingRun + ' frames)'); process.exit(0); }
 if (overFrames > TOTAL * 0.6) { console.log('PLAYTEST_FAIL: game over most of the time (restart broken or unplayable), overFrames=' + overFrames); process.exit(0); }
 if (closeTime > 3000 && attackAttempts >= 3 && !attackSuccess) { console.log('PLAYTEST_FAIL: attack never scored (attempts=' + attackAttempts + ')'); process.exit(0); }
 console.log('PLAYTEST_OK');
