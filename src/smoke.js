@@ -12,14 +12,14 @@ const ctxStub = new Proxy({}, { get: (t, k) => {
   if (k === 'getImageData') return () => ({ data: [] });
   return () => {};
 }, set: () => true });
-const canvasStub = { width: 480, height: 640, getContext: () => ctxStub, addEventListener: () => {}, style: {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 480, height: 640 }) };
-const elStub = () => ({ addEventListener: () => {}, style: {}, textContent: '', innerText: '', width: 480, height: 640, getContext: () => ctxStub, getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) });
+const canvasStub = { width: 480, height: 800, getContext: () => ctxStub, addEventListener: () => {}, style: {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 480, height: 800 }) };
+const elStub = () => ({ addEventListener: () => {}, style: {}, textContent: '', innerText: '', width: 480, height: 800, getContext: () => ctxStub, getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) });
 global.document = { getElementById: () => elStub(), querySelector: () => elStub(), querySelectorAll: () => [], addEventListener: () => {}, createElement: () => elStub(), body: elStub() };
 // getElementById('canvas') 系は canvas スタブを返すよう差し替え
 const _el = global.document.getElementById;
-global.document.getElementById = (id) => { const e = _el(id); e.getContext = () => ctxStub; e.width = 480; e.height = 640; return e; };
-global.window = { addEventListener: () => {}, innerWidth: 480, innerHeight: 640 };
-global.innerWidth = 480; global.innerHeight = 640;
+global.document.getElementById = (id) => { const e = _el(id); e.getContext = () => ctxStub; e.width = 480; e.height = 800; return e; };
+global.window = { addEventListener: () => {}, innerWidth: 480, innerHeight: 800 };
+global.innerWidth = 480; global.innerHeight = 800;
 global.addEventListener = () => {};
 global.removeEventListener = () => {};
 let rafCb = null;

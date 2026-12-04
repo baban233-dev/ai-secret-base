@@ -274,9 +274,10 @@ SMOKE_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "smoke.js")
 
 def _smoke_check(task_id, code):
     """完成した実物をヘッドレスで実行し、起動エラー・実行時エラーを検出する。
-    戻り値: (ok: bool, detail: str)。node が無い環境ではチェックをスキップして ok を返す。"""
+    戻り値: (ok: bool, detail: str)。検査できない場合は ERROR として ok=False を返す
+    （検証できなかったものを合格にしない、2026-12-04 外部検証での指摘）。"""
     if not os.path.exists(NODE_BIN) or not os.path.exists(SMOKE_JS):
-        return True, "smoke check skipped (node not installed)"
+        return False, "ERROR: smoke check unavailable (node not installed)"
     try:
         import subprocess, tempfile
         with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False, encoding="utf-8") as f:
@@ -291,7 +292,7 @@ def _smoke_check(task_id, code):
             return True, out
         return False, out or "SMOKE_FAIL: no output"
     except Exception as e:
-        return True, "smoke check error (ignored): %s" % e
+        return False, "ERROR: smoke check exception: %s" % e
 
 
 PLAYTEST_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "playtest.js")
@@ -300,7 +301,7 @@ PLAYTEST_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "playtest
 def _playtest_check(task_id, code):
     """自動プレイテスト係：botが60秒プレイして、遊べるかどうかを数値で判定する。"""
     if not os.path.exists(NODE_BIN) or not os.path.exists(PLAYTEST_JS):
-        return True, "playtest skipped (node not installed)"
+        return False, "ERROR: playtest unavailable (node not installed)"
     try:
         import subprocess, tempfile
         with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False, encoding="utf-8") as f:
@@ -318,7 +319,7 @@ def _playtest_check(task_id, code):
             return True, metrics or verdict
         return False, (verdict + " | " + metrics).strip()
     except Exception as e:
-        return True, "playtest error (ignored): %s" % e
+        return False, "ERROR: playtest exception: %s" % e
 
 
 def _try_balance(code):
@@ -375,7 +376,7 @@ GAME_CONTRACT = (
     "consumeTap()（タップされた瞬間だけ true を返す）, onTap(x,y) を定義するとタップ時に呼ばれる, clamp(v,a,b), rand(a,b), hit(a,b)（矩形の当たり判定）。"
     "書くのは：状態の変数宣言と、function init(){}、function update(dt){}、function draw(){} の3関数だけです（dtはミリ秒）。"
     "禁止：HTML、canvasの取得、addEventListener、requestAnimationFrame、独自のループ、土台と同じ名前（ctx,W,H,keys,pointer,clamp,rand,hit,consumeTap）の再宣言。"
-    "状態は必ず player, enemies, obstacles, shurikens, score, gameOver という名前の変数で保持すること（自動プレイテストが読みます）。"
+    "状態は、ゲームに存在する要素について player, enemies, obstacles, shurikens（飛び道具）, score, gameOver という名前の変数で保持すること（無い要素は宣言しなくてよい。自動プレイテストが読むので独自の名前にしないこと）。"
     "出力はJavaScriptコードだけ。前置き・説明・コードフェンスは禁止です。"
 )
 
@@ -389,7 +390,7 @@ def _checklist_verify(task, code):
         % (task["content"], code[:2600]),
     )
     if not review:
-        return []
+        return None
     return [ln.strip() for ln in review.split("\n") if ln.strip().startswith("NG")]
 
 
@@ -397,8 +398,9 @@ SYNTAX_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "syntaxchec
 
 
 def _syntax_check(js):
+    """戻り値: (status, line, msg)。status は ok / fail / error（検査不能）。"""
     if not os.path.exists(NODE_BIN) or not os.path.exists(SYNTAX_JS):
-        return True, 0, ""
+        return "error", 0, "node not installed"
     try:
         import subprocess, tempfile
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as f:
@@ -410,12 +412,12 @@ def _syntax_check(js):
         finally:
             os.unlink(tmp)
         if out.startswith("SYNTAX_OK"):
-            return True, 0, ""
+            return "ok", 0, ""
         import re as _re
         m = _re.search(r"line=(\d+)", out)
-        return False, int(m.group(1)) if m else 0, out
-    except Exception:
-        return True, 0, ""
+        return "fail", int(m.group(1)) if m else 0, out
+    except Exception as e:
+        return "error", 0, str(e)
 
 
 def _repair_syntax(task, builder, engine, js, line, msg):
@@ -437,8 +439,8 @@ def _repair_syntax(task, builder, engine, js, line, msg):
     if not fixed or len(fixed) > len(region) * 3 + 200:
         return None
     new_js = "\n".join(lines[:lo] + [fixed] + lines[hi:])
-    ok, _, _ = _syntax_check(new_js)
-    return new_js if ok else None
+    st, _, _ = _syntax_check(new_js)
+    return new_js if st == "ok" else None
 
 
 def run_game_task(task, resume=False, attempt=1):
@@ -467,7 +469,7 @@ def run_game_task(task, resume=False, attempt=1):
             "■飛び道具（速さ px/秒） / ■ゲームオーバー条件 / ■スコア / ■再スタート方法\n"
             "画面サイズは土台の仕様で480×800固定です（変更不可）。依頼に書かれていない数値は、遊びやすい標準的な値で決めてください。\n\n依頼：%s\n%s" % (task["title"], task["content"])
         )
-        for _planner_id in ("noa", "rei", "minato", "shion"):
+        for _planner_id in ("noa", "rei"):
             try:
                 sheet_text, _serr = call_employee(task_id, EMP_BY_ID[_planner_id], spec_prompt)
             except Exception as _e:
@@ -508,7 +510,7 @@ def run_game_task(task, resume=False, attempt=1):
                 "続きです。次の関数から再開してください（前の末尾の繰り返し・文の途中からの再開は禁止）。"
                 "先頭で宣言した名前はそのまま使い、新しい名前を発明しないこと。"
                 "完成したら最後に //END、終わらなければ //CONTINUE を付けてください。\n\n依頼：%s\n\n先頭（宣言部）：\n%s\n\n前回の末尾：\n%s"
-                % (task["title"], js[:1000], js[-2500:])
+                % (task["title"], js[:1000], js[-1200:])
             )
         content = None
         attempts = 0
@@ -550,8 +552,8 @@ def run_game_task(task, resume=False, attempt=1):
                 ("土台ファイル（game_shell.html）が見つかりません。", now_iso(), task_id))
         return
     assembled = shell.replace("/*__GAME_CODE__*/", js)
-    syn_ok, syn_line, syn_msg = _syntax_check(js)
-    if not syn_ok:
+    syn_status, syn_line, syn_msg = _syntax_check(js)
+    if syn_status == "fail":
         repaired = _repair_syntax(task, builder, rotation[0] if rotation else builder["engine"], js, syn_line, syn_msg)
         if repaired:
             js = repaired
@@ -573,7 +575,7 @@ def run_game_task(task, resume=False, attempt=1):
         if not pt_ok:
             smoke_ok, smoke_detail = False, "プレイテスト不合格：" + play_detail
     if not smoke_ok:
-        if attempt < 3:
+        if attempt < 2:
             retry_task = dict(task)
             retry_task["spec_sheet"] = sheet
             retry_task["content"] = (task["content"] +
@@ -594,6 +596,8 @@ def run_game_task(task, resume=False, attempt=1):
         if sheet:
             chk_task["content"] = task["content"] + "\n\n【仕様シート】\n" + sheet
         ngs = _checklist_verify(chk_task, js)
+        if ngs is None:
+            note = "\n（仕様チェックは応答がなかったため未実施です）"
         if ngs and not task.get("auto_fixed"):
             db_exec("UPDATE tasks SET auto_fixed=1, updated_at=? WHERE id=?", (now_iso(), task_id))
             fix_id = db_exec(
@@ -851,8 +855,8 @@ def run_artifact_task(task, resume=False, attempt=1):
                     art_path = _save_artifact(task_id, code)
                     smoke_ok, smoke_detail = True, detail2 + " (brace-balanced)"
         if not smoke_ok:
-            if attempt < 3:
-                # 自動リトライ：検出エラーを依頼文に足して、最初から作り直す（最大3回まで）
+            if attempt < 2:
+                # 自動リトライ：検出エラーを依頼文に足して、最初から作り直す（最大2回まで）
                 retry_task = dict(task)
                 retry_task["content"] = (task["content"] +
                     "\n【重要】前回の生成では自動テストで次のエラーが出ました：%s。このエラーを絶対に起こさないこと。"
