@@ -443,6 +443,111 @@ def _repair_syntax(task, builder, engine, js, line, msg):
     return new_js if st == "ok" else None
 
 
+
+def _gen_one(task_id, builder, rotation, system, user_text, label):
+    """エンジンを持ち回しながら1回生成する（枠切れ・5xx・空応答で次のエンジンへ）。"""
+    content, error = None, None
+    attempts = 0
+    while attempts < 3:
+        engine = rotation[0] if rotation else builder["engine"]
+        content, error = _gen_call(task_id, builder, engine, system, user_text, label)
+        attempts += 1
+        if content:
+            break
+        if error in ("ENGINE_QUOTA_EXHAUSTED", "PROVIDER_QUOTA") and engine in rotation and len(rotation) > 1:
+            rotation.remove(engine)
+            continue
+        if error and error.startswith("PROVIDER_HTTP_5") and engine in rotation and len(rotation) > 1:
+            rotation.remove(engine)
+            continue
+        if error == "EMPTY_RESPONSE" and engine in rotation and len(rotation) > 1:
+            rotation.remove(engine)
+            continue
+        break
+    return content, error
+
+
+def _gen_game_by_functions(task, builder, rotation, system):
+    """関数単位生成（2026-12-04、ChatGPT/Grok両検証の提案で導入）：
+    1) 宣言部と関数一覧（署名つき）を先に決める 2) 関数ごとに生成して個別に構文チェック
+    3) 機械的に組み立てる。失敗したら ("", "") を返し、呼び出し側が従来方式（継ぎ足し生成）に倒す。"""
+    import re as _re
+    task_id = task["id"]
+    manifest_text = (
+        "次のゲームについて、コードはまだ書かず、設計だけを次の形式で出力してください。\n"
+        "=== DECLS ===\n（状態変数と定数の宣言だけを let/const で書く。必要な状態はすべてここで宣言すること）\n"
+        "=== FUNCS ===\n（関数ごとに1行：関数名(引数): 役割。init() / update(dt) / draw() は必須。他に必要な関数だけ追加し、最大8個まで）\n\n"
+        "依頼：%s\n%s" % (task["title"], task["content"])
+    )
+    mtext, merr = _gen_one(task_id, builder, rotation, system, manifest_text, "game-manifest")
+    if not mtext:
+        print("per-function: manifest failed: %r" % merr, flush=True)
+        return "", ""
+    dm = _re.search(r"=== DECLS ===\s*(.*?)\s*=== FUNCS ===\s*(.*)", mtext, _re.S)
+    if not dm:
+        print("per-function: manifest unparsable", flush=True)
+        return "", ""
+    decl_lines = []
+    for ln in dm.group(1).split("\n"):
+        ln = ln.strip().strip("`")
+        if _re.match(r"^(let|const|var)\s", ln) and "function" not in ln:
+            decl_lines.append(ln)
+    decls = "\n".join(decl_lines)[:900]
+    funcs = []
+    for ln in dm.group(2).split("\n"):
+        fm = _re.match(r"\s*[-*]?\s*([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*[:\uff1a]?\s*(.*)", ln)
+        if fm:
+            funcs.append((fm.group(1), fm.group(2).strip(), fm.group(3).strip()))
+    names = [f[0] for f in funcs]
+    if not decls or not all(n in names for n in ("init", "update", "draw")):
+        print("per-function: manifest missing essentials: %r" % names, flush=True)
+        return "", ""
+    funcs = funcs[:8]
+    sig_list = "\n".join("%s(%s): %s" % f for f in funcs)
+    bodies = {}
+    for name, args, role in funcs:
+        ut = (
+            "次の関数のコードだけを出力してください（この関数以外は書かない。前置き・説明・コードフェンス禁止）。\n"
+            "関数：%s(%s) — %s\n40行以内、コメントなし。宣言部にある名前だけを使い、新しい名前を発明しないこと。\n\n"
+            "宣言部：\n%s\n\n関数一覧：\n%s\n\n依頼：%s" % (name, args, role, decls, sig_list, task["title"])
+        )
+        body = None
+        for _try in range(2):
+            text, ferr = _gen_one(task_id, builder, rotation, system, ut, "game-func-" + name)
+            if not text:
+                print("per-function: %s gen failed: %r" % (name, ferr), flush=True)
+                break
+            cand = _strip_code(text)
+            ext = _extract_functions(cand)
+            if name in ext:
+                a, b = ext[name]
+                cand = cand[a:b]
+            elif ("function %s(" % name) not in cand:
+                am = _re.search(r"(?:const|let|var)\s+" + _re.escape(name) + r"\s*=\s*(\([^)]*\))\s*=>\s*\{", cand)
+                if am:
+                    depth = 0
+                    j = am.end() - 1
+                    while j < len(cand):
+                        if cand[j] == "{":
+                            depth += 1
+                        elif cand[j] == "}":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                        j += 1
+                    cand = "function %s%s{%s}" % (name, am.group(1), cand[am.end():j])
+            st, _ln, _msg = _syntax_check(cand)
+            if st == "ok" and ("function %s(" % name) in cand:
+                body = cand
+                break
+            print("per-function: %s syntax/extraction failed (try %d): %r" % (name, _try, cand[:200]), flush=True)
+        if body is None:
+            return "", ""
+        bodies[name] = body
+    js = decls + "\n" + "\n".join(bodies[f[0]] for f in funcs)
+    return js, "関数単位"
+
+
 def run_game_task(task, resume=False, attempt=1):
     task_id = task["id"]
     builder = dict(EMP_BY_ID["kai"])
@@ -498,6 +603,16 @@ def run_game_task(task, resume=False, attempt=1):
     gen_calls = 0
     error = None
     complete = "//END" in js
+    gen_mode = ""
+    if not complete and not resume:
+        js_pf, gen_mode = _gen_game_by_functions(task, builder, rotation, system)
+        if js_pf:
+            js = js_pf
+            complete = True
+            try:
+                _save_game(task_id, js, _load_shell().replace("/*__GAME_CODE__*/", js))
+            except Exception:
+                pass
     while not complete and gen_calls < 6:
         if not js:
             user_text = (
@@ -608,7 +723,7 @@ def run_game_task(task, resume=False, attempt=1):
             note = "\n仕様チェックで %d 件の不足が見つかったため、自動で修正タスク（#%d）を作成しました：\n%s" % (len(ngs), fix_id, "\n".join(ngs))
     except Exception:
         pass
-    result = "ゲームを作成しました（%s担当、エンジン：%s、土台＋JS %dバイト）。\n自動プレイテスト合格：%s\n開く：%s%s" % (builder["name"], builder["engine"], len(assembled.encode("utf-8")), play_detail, url, note)
+    result = "ゲームを作成しました（%s担当、エンジン：%s、生成方式：%s、土台＋JS %dバイト）。\n自動プレイテスト合格：%s\n開く：%s%s" % (builder["name"], builder["engine"], gen_mode or "従来方式", len(assembled.encode("utf-8")), play_detail, url, note)
     if sheet:
         result += "\n\n【仕様シート】\n" + sheet
     db_exec("UPDATE tasks SET status='done', result=?, artifact_path=?, updated_at=? WHERE id=?",
