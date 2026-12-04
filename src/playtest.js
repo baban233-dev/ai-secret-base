@@ -114,7 +114,7 @@ try {
       if (frames % 6 === 0) {
         const sBefore = typeof st.score === 'number' ? st.score : 0;
         const eBefore = E.length;
-        tap(pc.x, pc.y);
+        tap(Math.round(near.x + (near.w || 0) / 2), Math.round(near.y + (near.h || 0) / 2));
         key('Space', true); key('Space', false);
         attackAttempts++;
         // success is evaluated next frame via score/enemy delta
