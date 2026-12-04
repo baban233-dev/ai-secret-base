@@ -645,6 +645,13 @@ def _patch_prompt(task, code, funcs):
     import re as _re
     first_fn = min((v[0] for v in funcs.values()), default=len(code))
     head = code[:first_fn][:700]
+    # トップレベルの宣言をすべて集める（カイが存在しない定数名を発明する事故の対策、2026-12-04）
+    decls = []
+    for ln in code.split("\n"):
+        if _re.match(r"^(const|let|var)\s+[A-Za-z_$]", ln.strip()) and not ln.startswith((" ", "\t")):
+            if ln.strip() not in decls:
+                decls.append(ln.strip())
+    decl_text = "\n".join(decls)[:900]
     fix = task["content"]
     tokens = [t for t in _re.split(r"[^A-Za-z0-9_]+", fix) if len(t) >= 3]
     scored = []
@@ -657,10 +664,10 @@ def _patch_prompt(task, code, funcs):
     parts = [
         "次の修正依頼について、差し替える関数だけを出力してください。形式（関数ごとに繰り返し可）：\n"
         "=== REPLACE: 関数名 ===\n（その関数の完全な新しいコード）\n=== END ===\n"
-        "存在しない関数名は使わないこと。関数の中身以外（変数宣言など）は変更できません。新しい関数は短く書くこと（1関数40行以内、コメントなし、短い変数名可）。",
+        "存在しない関数名は使わないこと。関数の中身以外（変数宣言など）は変更できません。新しい関数は短く書くこと（1関数40行以内、コメントなし、短い変数名可）。宣言部に無い定数・変数名は絶対に使わないこと（必要なら数値を直接書くこと）。",
         "修正依頼：%s" % fix,
         "関数一覧：%s" % ", ".join(sorted(funcs.keys())),
-        "宣言部：\n%s" % head,
+        "宣言部：\n%s\n既存の宣言一覧：\n%s" % (head, decl_text),
     ]
     budget = 3300 - sum(len(p) for p in parts)
     for _, _, name, body in chosen:
