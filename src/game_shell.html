@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>game</title>
+<style>
+html,body{margin:0;padding:0;background:#111;height:100%;overflow:hidden}
+#game{display:block;width:100%;height:auto;max-height:100vh;margin:0 auto;background:#222;touch-action:none}
+</style></head><body>
+<canvas id="game" width="480" height="800"></canvas>
+<script>
+"use strict";
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+const W = 480, H = 800;
+const keys = {};
+const pointer = {down:false, x:W/2, y:H/2};
+let _tapFlag = false, _downT = 0, _downX = 0, _downY = 0;
+function consumeTap(){ const t = _tapFlag; _tapFlag = false; return t; }
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function rand(a,b){ return a + Math.random()*(b-a); }
+function hit(a,b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+function _toGame(e){ const r = cvs.getBoundingClientRect(); return { x:(e.clientX - r.left) * W / r.width, y:(e.clientY - r.top) * H / r.height }; }
+cvs.addEventListener('pointerdown', e => { e.preventDefault(); const p = _toGame(e); pointer.down = true; pointer.x = p.x; pointer.y = p.y; _downT = performance.now(); _downX = p.x; _downY = p.y; });
+cvs.addEventListener('pointermove', e => { const p = _toGame(e); pointer.x = p.x; pointer.y = p.y; });
+cvs.addEventListener('pointerup', e => { if (pointer.down && performance.now() - _downT < 300 && Math.abs(pointer.x - _downX) < 24 && Math.abs(pointer.y - _downY) < 24) { _tapFlag = true; if (typeof onTap === 'function') onTap(pointer.x, pointer.y); } pointer.down = false; });
+cvs.addEventListener('pointercancel', () => { pointer.down = false; });
+cvs.addEventListener('touchmove', e => { e.preventDefault(); }, {passive:false});
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code.indexOf('Arrow') === 0 || e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', e => { keys[e.code] = false; });
+/*__GAME_CODE__*/
+if (typeof init === 'function') init();
+let _last = 0;
+function _loop(ts){ const dt = Math.min(50, (ts - _last) || 16.7); _last = ts; if (typeof update === 'function') update(dt); if (typeof draw === 'function') draw(); requestAnimationFrame(_loop); }
+requestAnimationFrame(_loop);
+</script>
+</body></html>

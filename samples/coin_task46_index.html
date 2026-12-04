@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>game</title>
+<style>
+html,body{margin:0;padding:0;background:#111;height:100%;overflow:hidden}
+#game{display:block;width:100%;height:auto;max-height:100vh;margin:0 auto;background:#222;touch-action:none}
+</style></head><body>
+<canvas id="game" width="480" height="800"></canvas>
+<script>
+"use strict";
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+const W = 480, H = 800;
+const keys = {};
+const pointer = {down:false, x:W/2, y:H/2};
+let _tapFlag = false, _downT = 0, _downX = 0, _downY = 0;
+function consumeTap(){ const t = _tapFlag; _tapFlag = false; return t; }
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function rand(a,b){ return a + Math.random()*(b-a); }
+function hit(a,b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+function _toGame(e){ const r = cvs.getBoundingClientRect(); return { x:(e.clientX - r.left) * W / r.width, y:(e.clientY - r.top) * H / r.height }; }
+cvs.addEventListener('pointerdown', e => { e.preventDefault(); const p = _toGame(e); pointer.down = true; pointer.x = p.x; pointer.y = p.y; _downT = performance.now(); _downX = p.x; _downY = p.y; });
+cvs.addEventListener('pointermove', e => { const p = _toGame(e); pointer.x = p.x; pointer.y = p.y; });
+cvs.addEventListener('pointerup', e => { if (pointer.down && performance.now() - _downT < 300 && Math.abs(pointer.x - _downX) < 24 && Math.abs(pointer.y - _downY) < 24) { _tapFlag = true; if (typeof onTap === 'function') onTap(pointer.x, pointer.y); } pointer.down = false; });
+cvs.addEventListener('pointercancel', () => { pointer.down = false; });
+cvs.addEventListener('touchmove', e => { e.preventDefault(); }, {passive:false});
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code.indexOf('Arrow') === 0 || e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', e => { keys[e.code] = false; });
+let player = null;
+let enemies = [];
+let obstacles = [];
+let shurikens = [];
+let score = 0;
+let gameOver = false;
+
+let timeRemaining = 30000;
+let coinTimer = 0;
+let coin = null;
+let restartWait = false;
+
+function init() {
+  score = 0;
+  gameOver = false;
+  timeRemaining = 30000;
+  coinTimer = 0;
+  coin = null;
+  restartWait = false;
+}
+
+function onTap(x, y) {
+  if (gameOver) {
+    if (restartWait) {
+      init();
+    }
+    return;
+  }
+  
+  if (coin && !coin.expired) {
+    let dx = x - coin.x;
+    let dy = y - coin.y;
+    let r = coin.radius + 15; // タップ判定を少し広げる
+    if (dx * dx + dy * dy <= r * r) {
+      score += 5;
+      coin = null;
+    }
+  }
+}
+
+function update(dt) {
+  if (gameOver) {
+    if (consumeTap()) {
+      restartWait = true;
+    }
+    return;
+  }
+
+  timeRemaining -= dt;
+  if (timeRemaining <= 0) {
+    timeRemaining = 0;
+    gameOver = true;
+    restartWait = false;
+    return;
+  }
+
+  coinTimer += dt;
+  if (!coin && coinTimer >= 2000) {
+    coinTimer = 0;
+    let rx = rand(40, W - 40);
+    let ry = rand(100, H - 100);
+    coin = {
+      x: rx,
+      y: ry,
+      radius: 20,
+      life: 1500,
+      expired: false
+    };
+  }
+
+  if (coin) {
+    coin.life -= dt;
+    if (coin.life <= 0) {
+      coin = null;
+    }
+  }
+}
+
+function draw() {
+  ctx.fillStyle = "#222233";
+  ctx.fillRect(0, 0, W, H);
+
+  // UI表示
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "24px sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("スコア: " + score, 20, 50);
+
+  ctx.textAlign = "right";
+  let sec = Math.ceil(timeRemaining / 1000);
+  ctx.fillText("残り時間: " + sec + "秒", W - 20, 50);
+
+  // コイン描画
+  if (coin && !coin.expired) {
+    ctx.fillStyle = "#ffd700";
+    ctx.beginPath();
+    ctx.arc(coin.x, coin.y, coin.radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "#ffaa00";
+    ctx.stroke();
+
+    ctx.fillStyle = "#7b5800";
+    ctx.font = "bold 20px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("¥", coin.x, coin.y);
+    ctx.textBaseline = "alphabetic";
+  }
+
+  // ゲームオーバー画面
+  if (gameOver) {
+    ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = "#ff4444";
+    ctx.font = "bold 40px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("ゲームオーバー", W / 2, H / 2 - 40);
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "24px sans-serif";
+    ctx.fillText("最終スコア: " + score, W / 2, H / 2 + 10);
+
+    ctx.font = "18px sans-serif";
+    ctx.fillText("タップして再スタート", W / 2, H / 2 + 70);
+  }
+}
+
+if (typeof init === 'function') init();
+let _last = 0;
+function _loop(ts){ const dt = Math.min(50, (ts - _last) || 16.7); _last = ts; if (typeof update === 'function') update(dt); if (typeof draw === 'function') draw(); requestAnimationFrame(_loop); }
+requestAnimationFrame(_loop);
+</script>
+</body></html>

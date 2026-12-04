@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>game</title>
+<style>
+html,body{margin:0;padding:0;background:#111;height:100%;overflow:hidden}
+#game{display:block;width:100%;height:auto;max-height:100vh;margin:0 auto;background:#222;touch-action:none}
+</style></head><body>
+<canvas id="game" width="480" height="800"></canvas>
+<script>
+"use strict";
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+const W = 480, H = 800;
+const keys = {};
+const pointer = {down:false, x:W/2, y:H/2};
+let _tapFlag = false, _downT = 0, _downX = 0, _downY = 0;
+function consumeTap(){ const t = _tapFlag; _tapFlag = false; return t; }
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function rand(a,b){ return a + Math.random()*(b-a); }
+function hit(a,b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+function _toGame(e){ const r = cvs.getBoundingClientRect(); return { x:(e.clientX - r.left) * W / r.width, y:(e.clientY - r.top) * H / r.height }; }
+cvs.addEventListener('pointerdown', e => { e.preventDefault(); const p = _toGame(e); pointer.down = true; pointer.x = p.x; pointer.y = p.y; _downT = performance.now(); _downX = p.x; _downY = p.y; });
+cvs.addEventListener('pointermove', e => { const p = _toGame(e); pointer.x = p.x; pointer.y = p.y; });
+cvs.addEventListener('pointerup', e => { if (pointer.down && performance.now() - _downT < 300 && Math.abs(pointer.x - _downX) < 24 && Math.abs(pointer.y - _downY) < 24) { _tapFlag = true; if (typeof onTap === 'function') onTap(pointer.x, pointer.y); } pointer.down = false; });
+cvs.addEventListener('pointercancel', () => { pointer.down = false; });
+cvs.addEventListener('touchmove', e => { e.preventDefault(); }, {passive:false});
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code.indexOf('Arrow') === 0 || e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', e => { keys[e.code] = false; });
+let player, obstacles, enemies, shurikens, bgY, score, gameOver, spawnTimerObs, spawnTimerEn;
+const PLAYER_SPEED = 0.3; // px/ms
+const SCROLL_SPEED = 0.05; // px/ms
+const ATTACK_RANGE = 50;
+const OBSTACLE_W = 110, OBSTACLE_H = 20;
+const ENEMY_W = 40, ENEMY_H = 40;
+function init(){
+    player = {x:W/2, y:H*0.8, w:30, h:30};
+    obstacles = [];
+    enemies = [];
+    shurikens = [];
+    bgY = 0;
+    score = 0;
+    gameOver = false;
+    spawnTimerObs = 0;
+    spawnTimerEn = 0;
+}
+function update(dt){
+    if(gameOver){
+        if(consumeTap()) init();
+        return;
+    }
+    bgY=(bgY+SCROLL_SPEED*dt)%H;
+    if(pointer.down){
+        const dx=pointer.x-player.x,dy=pointer.y-player.y,d=Math.hypot(dx,dy);
+        if(d>4){const s=PLAYER_SPEED*dt;player.x+=(dx/d)*Math.min(s,d);player.y+=(dy/d)*Math.min(s,d);}
+    }
+    player.x=clamp(player.x,0,W);player.y=clamp(player.y,0,H);
+    spawnTimerObs-=dt;
+    if(spawnTimerObs<=0){
+        if(obstacles.length<8)obstacles.push({x:rand(0,W-OBSTACLE_W),y:-OBSTACLE_H,w:OBSTACLE_W,h:OBSTACLE_H});
+        spawnTimerObs=rand(900,1400);
+    }
+    spawnTimerEn-=dt;
+    if(spawnTimerEn<=0){
+        enemies.push({x:rand(0,W-ENEMY_W),y:-ENEMY_H,w:ENEMY_W,h:ENEMY_H,type:rand(0,1)<0.5?'samurai':'ninja',timer:0});
+        spawnTimerEn=rand(800,1500);
+    }
+    for(let i=obstacles.length-1;i>=0;i--){
+        const o=obstacles[i];o.y+=SCROLL_SPEED*dt;
+        if(o.y>H){obstacles.splice(i,1);score+=10;continue;}
+        if(hit(player,o)){
+            const dl=player.x+player.w-o.x, dr=o.x+o.w-player.x, dtp=player.y+player.h-o.y, db=o.y+o.h-player.y;
+            const m=Math.min(dl,dr,dtp,db);
+            if(m===dl)player.x-=dl;else if(m===dr)player.x+=dr;else if(m===dtp)player.y-=dtp;else player.y+=db;
+        }
+    }
+    for(let i=enemies.length-1;i>=0;i--){
+        const e=enemies[i];e.y+=SCROLL_SPEED*dt*1.2;
+        if(e.type==='ninja'){
+            e.timer+=dt;
+            if(e.timer>=1200){
+                e.timer=0;const dx=player.x-e.x,dy=player.y-e.y,d=Math.hypot(dx,dy)||1;
+                shurikens.push({x:e.x+e.w/2,y:e.y+e.h/2,w:10,h:10,vx:(dx/d)*0.25,vy:(dy/d)*0.25});
+            }
+        }
+        if(e.y>H){enemies.splice(i,1);continue;}
+        if(hit(player,e))gameOver=true;
+    }
+    if(consumeTap()){
+        player.swingT=150;
+        for(let i=enemies.length-1;i>=0;i--){
+            const e=enemies[i];
+            if((player.x-e.x)**2+(player.y-e.y)**2 < 45**2){enemies.splice(i,1);score+=50;}
+        }
+    }
+}
+function draw(){
+    ctx.fillStyle='#2b1d0c';
+    ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#3d2812';
+    ctx.fillRect(0,bgY,W,H);
+    ctx.fillRect(0,bgY-H,W,H);
+    ctx.fillStyle='#8b5a2b';
+    for(const o of obstacles)ctx.fillRect(o.x,o.y,o.w,o.h);
+    for(const e of enemies){
+        ctx.fillStyle=e.type==='samurai'?'#c0392b':'#7f8c8d';
+        ctx.fillRect(e.x,e.y,e.w,e.h);
+    }
+    ctx.fillStyle='#f1c40f';
+    for(const s of shurikens){
+        ctx.beginPath();
+        ctx.arc(s.x,s.y,6,0,Math.PI*2);
+        ctx.fill();
+    }
+    ctx.fillStyle='#27ae60';
+    ctx.fillRect(player.x-player.w/2,player.y-player.h/2,player.w,player.h);
+    if(player.swingT>0){
+        ctx.fillStyle='#ffe27a';
+        ctx.beginPath();
+        ctx.moveTo(player.x,player.y);
+        ctx.arc(player.x,player.y,45,0,Math.PI*1.5);
+        ctx.closePath();
+        ctx.fill();
+    }
+    ctx.fillStyle='#ffffff';
+    ctx.font='20px sans-serif';
+    ctx.fillText('Score: '+score,20,40);
+    if(gameOver){
+        ctx.fillStyle='rgba(0,0,0,0.7)';
+        ctx.fillRect(0,0,W,H);
+        ctx.fillStyle='#ffffff';
+        ctx.font='40px sans-serif';
+        ctx.textAlign='center';
+        ctx.fillText('GAME OVER',W/2,H/2-20);
+        ctx.font='20px sans-serif';
+        ctx.fillText('Tap to Restart',W/2,H/2+30);
+        ctx.textAlign='left';
+    }
+}
+if (typeof init === 'function') init();
+let _last = 0;
+function _loop(ts){ const dt = Math.min(50, (ts - _last) || 16.7); _last = ts; if (typeof update === 'function') update(dt); if (typeof draw === 'function') draw(); requestAnimationFrame(_loop); }
+requestAnimationFrame(_loop);
+</script>
+</body></html>

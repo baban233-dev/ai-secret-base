@@ -1,0 +1,131 @@
+// Automated playtest for secret-base shell games.
+// Usage: node playtest.js <html-file>
+// Prints PLAYTEST_OK / PLAYTEST_FAIL: <reason> plus a METRICS line.
+const fs = require('fs');
+const html = fs.readFileSync(process.argv[2], 'utf8');
+const blocks = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+if (!blocks.length) { console.log('PLAYTEST_FAIL: no script'); process.exit(0); }
+blocks[blocks.length - 1] += `
+;global.__state = () => {
+  const g = (n) => { try { return eval(n); } catch (e) { return undefined; } };
+  return {
+    player: g('player'), enemies: g('enemies'), obstacles: g('obstacles'),
+    shurikens: g('shurikens'), shots: g('shots'), bullets: g('bullets'),
+    score: g('score'), gameOver: g('gameOver'), over: g('over')
+  };
+};`;
+let fillRectCalls = 0;
+const ctxStub = new Proxy({}, { get: (t, k) => {
+  if (k === 'fillRect') return () => { fillRectCalls++; };
+  if (k === 'measureText') return () => ({ width: 10 });
+  if (k === 'createLinearGradient' || k === 'createRadialGradient') return () => ({ addColorStop: () => {} });
+  if (k === 'getImageData') return () => ({ data: [] });
+  return () => {};
+}, set: () => true });
+const listeners = {};
+const mkEl = () => ({ addEventListener: (n, f) => { (listeners[n] = listeners[n] || []).push(f); }, style: {}, width: 480, height: 800, textContent: '', getContext: () => ctxStub, getBoundingClientRect: () => ({ left: 0, top: 0, width: 480, height: 800 }) });
+const canvasEl = mkEl();
+global.document = { getElementById: () => canvasEl, querySelector: () => canvasEl, querySelectorAll: () => [], addEventListener: (n, f) => { (listeners['doc:' + n] = listeners['doc:' + n] || []).push(f); }, createElement: () => mkEl(), body: mkEl() };
+global.window = { addEventListener: (n, f) => { (listeners['win:' + n] = listeners['win:' + n] || []).push(f); }, innerWidth: 480, innerHeight: 800 };
+global.innerWidth = 480; global.innerHeight = 800;
+global.addEventListener = global.window.addEventListener;
+global.removeEventListener = () => {};
+let simTime = 0;
+global.performance = { now: () => simTime };
+let rafCb = null;
+global.requestAnimationFrame = (f) => { rafCb = f; return 1; };
+global.cancelAnimationFrame = () => {};
+global.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+function fire(name, ev) { (listeners[name] || []).forEach(f => { try { f(ev); } catch (e) {} }); }
+function pointerEv(x, y) { return { preventDefault: () => {}, clientX: x, clientY: y }; }
+function tap(x, y) { fire('pointerdown', pointerEv(x, y)); fire('pointerup', pointerEv(x, y)); }
+function key(code, down) { fire('keydown', { code, preventDefault: () => {} }); if (!down) fire('keyup', { code, preventDefault: () => {} }); }
+
+try { for (const b of blocks) eval(b); } catch (e) { console.log('PLAYTEST_FAIL: LOAD ' + e.constructor.name + ': ' + e.message); process.exit(0); }
+if (typeof global.__state !== 'function') { console.log('PLAYTEST_FAIL: no state probe'); process.exit(0); }
+
+const S = () => global.__state();
+let frames = 0, maxObstacles = 0, obstacleBirths = 0, lastObstacleSet = new Set();
+let maxShotSpeed = 0, shotPrev = new Map();
+let attackAttempts = 0, attackSuccess = false, closeTime = 0, nanFound = false, restarts = 0;
+let prevScore = 0, prevEnemyCount = 0, pendingCheck = null, overFrames = 0;
+const DT = 16.7, TOTAL = 3600; // 60 seconds
+function trackShots(arr, dt) {
+  if (!Array.isArray(arr)) return;
+  const seen = new Set();
+  for (const s of arr) {
+    if (!s || typeof s.x !== 'number') continue;
+    seen.add(s);
+    if (shotPrev.has(s)) {
+      const p = shotPrev.get(s);
+      const d = Math.hypot(s.x - p.x, s.y - p.y);
+      const v = d / (dt / 1000);
+      if (v > maxShotSpeed && d < 400) maxShotSpeed = v;
+    }
+    shotPrev.set(s, { x: s.x, y: s.y });
+  }
+  for (const k of [...shotPrev.keys()]) if (!seen.has(k)) shotPrev.delete(k);
+}
+function checkNaN(arr) {
+  if (!Array.isArray(arr)) return;
+  for (const o of arr) if (o && (Number.isNaN(o.x) || Number.isNaN(o.y))) nanFound = true;
+}
+try {
+  while (frames < TOTAL) {
+    if (!rafCb) break;
+    const f = rafCb; rafCb = null; simTime += DT; f(simTime); frames++;
+    const st = S();
+    const P = st.player, E = Array.isArray(st.enemies) ? st.enemies : [], O = Array.isArray(st.obstacles) ? st.obstacles : [];
+    const shots = st.shurikens || st.shots || st.bullets || [];
+    if (O.length > maxObstacles) maxObstacles = O.length;
+    const nowSet = new Set(O);
+    for (const o of nowSet) if (!lastObstacleSet.has(o)) obstacleBirths++;
+    lastObstacleSet = nowSet;
+    trackShots(shots, DT); checkNaN(E); checkNaN(O); checkNaN(shots);
+    if (P && Number.isNaN(P.x)) nanFound = true;
+    const isOver = st.gameOver === true || st.over === true;
+    if (isOver) overFrames++;
+    if (isOver) { tap(240, 400); restarts++; continue; }
+    if (!P) continue;
+    const pc = { x: P.x + (P.w || 0) / 2, y: P.y + (P.h || 0) / 2 };
+    // find nearest enemy
+    let near = null, nd = 1e9;
+    for (const e of E) { const d = Math.hypot(e.x - P.x, e.y - P.y); if (d < nd) { nd = d; near = e; } }
+    if (near && nd < 140) {
+      closeTime += DT;
+      if (frames % 6 === 0) {
+        const sBefore = typeof st.score === 'number' ? st.score : 0;
+        const eBefore = E.length;
+        tap(pc.x, pc.y);
+        key('Space', true); key('Space', false);
+        attackAttempts++;
+        // success is evaluated next frame via score/enemy delta
+        pendingCheck = { sBefore, eBefore, frame: frames };
+      }
+    } else if (near) {
+      fire('pointerdown', pointerEv(Math.round(near.x + (near.w || 0) / 2), Math.round(near.y + (near.h || 0) / 2)));
+    } else if (frames % 120 === 0) {
+      fire('pointerdown', pointerEv(240, 300));
+    }
+    if (pendingCheck && frames > pendingCheck.frame) {
+      const sNow = typeof st.score === 'number' ? st.score : 0;
+      if (typeof S().score === 'number' ? (sNow > pendingCheck.sBefore) : (E.length < pendingCheck.eBefore)) attackSuccess = true;
+      pendingCheck = null;
+    }
+    prevScore = typeof st.score === 'number' ? st.score : prevScore;
+    prevEnemyCount = E.length;
+  }
+} catch (e) {
+  console.log('PLAYTEST_FAIL: RUNTIME(frame ' + frames + ') ' + e.constructor.name + ': ' + e.message);
+  process.exit(0);
+}
+const obstacleRate = obstacleBirths / (frames * DT / 1000 || 1);
+console.log('METRICS frames=' + frames + ' maxObstacles=' + maxObstacles + ' obstacleRate=' + obstacleRate.toFixed(2) + '/s maxShotSpeed=' + Math.round(maxShotSpeed) + 'px/s attackAttempts=' + attackAttempts + ' attackSuccess=' + attackSuccess + ' closeMs=' + Math.round(closeTime) + ' restarts=' + restarts + ' overFrames=' + overFrames + ' fillRect=' + fillRectCalls);
+if (frames < 3000) { console.log('PLAYTEST_FAIL: loop stopped early at frame ' + frames); process.exit(0); }
+if (nanFound) { console.log('PLAYTEST_FAIL: NaN position detected'); process.exit(0); }
+if (maxObstacles > 15) { console.log('PLAYTEST_FAIL: too many obstacles on field (' + maxObstacles + ')'); process.exit(0); }
+if (obstacleRate > 3.5) { console.log('PLAYTEST_FAIL: obstacle spawn rate too high (' + obstacleRate.toFixed(2) + '/s)'); process.exit(0); }
+if (maxShotSpeed > 1600) { console.log('PLAYTEST_FAIL: projectile too fast (' + Math.round(maxShotSpeed) + 'px/s)'); process.exit(0); }
+if (overFrames > TOTAL * 0.6) { console.log('PLAYTEST_FAIL: game over most of the time (restart broken or unplayable), overFrames=' + overFrames); process.exit(0); }
+if (closeTime > 3000 && attackAttempts >= 3 && !attackSuccess) { console.log('PLAYTEST_FAIL: attack never scored (attempts=' + attackAttempts + ')'); process.exit(0); }
+console.log('PLAYTEST_OK');
