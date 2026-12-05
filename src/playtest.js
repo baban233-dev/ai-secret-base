@@ -50,6 +50,7 @@ let frames = 0, maxObstacles = 0, obstacleBirths = 0, lastObstacleSet = new Set(
 let maxShotSpeed = 0, shotPrev = new Map();
 let attackAttempts = 0, attackSuccess = false, closeTime = 0, nanFound = false, restarts = 0;
 let prevScore = 0, prevEnemyCount = 0, pendingCheck = null, overFrames = 0;
+let holdReleaseAt = 0;
 let arcFrames = 0, swingRun = 0, maxSwingRun = 0, swingSeen = false;
 let prevSwing = null, sameSwingRun = 0, maxSameSwingRun = 0, stuckSwingValue = 0;
 const arcMids = [], faceDirs = new Set();
@@ -103,7 +104,8 @@ try {
     if (P && Number.isNaN(P.x)) nanFound = true;
     const isOver = st.gameOver === true || st.over === true;
     if (isOver) overFrames++;
-    if (isOver) { tap(240, 400); restarts++; continue; }
+    if (holdReleaseAt && frames >= holdReleaseAt) { fire('pointerup', pointerEv(240, 400)); holdReleaseAt = 0; }
+    if (isOver) { tap(240, 400); holdReleaseAt = 0; restarts++; continue; }
     if (!P) continue;
     const pc = { x: P.x + (P.w || 0) / 2, y: P.y + (P.h || 0) / 2 };
     // find nearest enemy
@@ -114,21 +116,36 @@ try {
       if (frames % 6 === 0) {
         const sBefore = typeof st.score === 'number' ? st.score : 0;
         const eBefore = E.length;
-        tap(Math.round(near.x + (near.w || 0) / 2), Math.round(near.y + (near.h || 0) / 2));
+        // press toward the enemy and HOLD: tap = attack/jump, holding = keep moving toward it (platformers)
+        fire('pointerdown', pointerEv(Math.round(near.x + (near.w || 0) / 2), Math.round(near.y + (near.h || 0) / 2)));
+        holdReleaseAt = frames + 20;
         key('Space', true); key('Space', false);
         attackAttempts++;
-        // success is evaluated next frame via score/enemy delta
-        pendingCheck = { sBefore, eBefore, frame: frames };
+        // success is evaluated over the next 40 frames: score up, a tracked enemy
+        // vanishing mid-screen, or its alive/active flag flipping off (walking off
+        // an edge does NOT count as a kill)
+        const tracked = new Map();
+        for (const e of E) tracked.set(e, { x: e.x, y: e.y, alive: e.alive, active: e.active });
+        pendingCheck = { sBefore, tracked, until: frames + 40 };
       }
     } else if (near) {
       fire('pointerdown', pointerEv(Math.round(near.x + (near.w || 0) / 2), Math.round(near.y + (near.h || 0) / 2)));
     } else if (frames % 120 === 0) {
       fire('pointerdown', pointerEv(240, 300));
     }
-    if (pendingCheck && frames > pendingCheck.frame) {
+    if (pendingCheck) {
       const sNow = typeof st.score === 'number' ? st.score : 0;
-      if (typeof S().score === 'number' ? (sNow > pendingCheck.sBefore) : (E.length < pendingCheck.eBefore)) attackSuccess = true;
-      pendingCheck = null;
+      let killed = sNow > pendingCheck.sBefore;
+      if (!killed) {
+        for (const [e, last] of pendingCheck.tracked) {
+          if (E.includes(e)) {
+            if ((e.alive === false && last.alive !== false) || (e.active === false && last.active !== false)) { killed = true; break; }
+            last.x = e.x; last.y = e.y; last.alive = e.alive; last.active = e.active;
+          } else if (last.x > -50 && last.x < 530 && last.y > -50 && last.y < 850) { killed = true; break; }
+        }
+      }
+      if (killed) { attackSuccess = true; pendingCheck = null; }
+      else if (frames > pendingCheck.until) pendingCheck = null;
     }
     prevScore = typeof st.score === 'number' ? st.score : prevScore;
     prevEnemyCount = E.length;
