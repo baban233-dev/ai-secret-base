@@ -1,0 +1,23 @@
+{
+  "task_id": 102,
+  "created_at": "2026-12-08T20:56:30",
+  "note": "決定的プローブ: 状態を直接置いて固定フレーム回し結果を見る。生成役は編集不可（ハッシュで凍結）",
+  "probes": [
+    {
+      "rule_id": "R2",
+      "kind": "initial_state",
+      "function": "init",
+      "setup": {
+        "enemies": [],
+        "obstacles": [],
+        "score": 0,
+        "gameOver": false
+      },
+      "frames": 2,
+      "expect": {
+        "score": 0,
+        "gameOver": false
+      }
+    }
+  ]
+}

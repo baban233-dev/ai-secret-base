@@ -1,0 +1,33 @@
+{
+  "task_id": 102,
+  "title": "ボクシングゲーム（一人称・正面対決）",
+  "genre": "横スクロールアクション",
+  "controls": [
+    "タップでジャンプ/決定"
+  ],
+  "win_lose": "ゲームオーバー条件は各ルール参照（クリア条件は依頼に明記がある場合のみ）",
+  "rules": [
+    {
+      "id": "R1",
+      "kind": "score",
+      "description": "対象を取ると点数が増える",
+      "expected": {
+        "score_increases": true
+      },
+      "function": "update"
+    },
+    {
+      "id": "R2",
+      "kind": "initial_state",
+      "description": "開始直後はゲームオーバーでなくスコア0",
+      "expected": {
+        "gameOver": false,
+        "score": 0
+      },
+      "function": "init"
+    }
+  ],
+  "fixed_at": "2026-12-08T20:56:30",
+  "source": "request+spec_sheet (AI生成前の固定、承認不要)",
+  "probes_sha256": "a915b20942898a09c4ff0238e854b457f16a1502ca5612ee46ac828691ea60b8"
+}

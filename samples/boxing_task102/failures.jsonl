@@ -1,0 +1,1 @@
+{"at": "2026-12-08T20:58:16", "signature": "ルールID: - / 期待: every used name is declared", "failures": ["ルールID: - / 期待: every used name is declared / 実際: undeclared name used: enemy / 関数: __gameState"]}

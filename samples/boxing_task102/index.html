@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>game</title>
+<style>
+html,body{margin:0;padding:0;background:#111;height:100%;overflow:hidden}
+#game{display:block;width:100%;height:auto;max-height:100vh;margin:0 auto;background:#222;touch-action:none}
+</style></head><body>
+<canvas id="game" width="480" height="800"></canvas>
+<script>
+"use strict";
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+const W = 480, H = 800;
+const keys = {};
+const pointer = {down:false, x:W/2, y:H/2};
+let _tapFlag = false, _downT = 0, _downX = 0, _downY = 0;
+function consumeTap(){ const t = _tapFlag; _tapFlag = false; return t; }
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function rand(a,b){ return a + Math.random()*(b-a); }
+function hit(a,b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+function _toGame(e){ const r = cvs.getBoundingClientRect(); return { x:(e.clientX - r.left) * W / r.width, y:(e.clientY - r.top) * H / r.height }; }
+cvs.addEventListener('pointerdown', e => { e.preventDefault(); const p = _toGame(e); pointer.down = true; pointer.x = p.x; pointer.y = p.y; _downT = performance.now(); _downX = p.x; _downY = p.y; });
+cvs.addEventListener('pointermove', e => { const p = _toGame(e); pointer.x = p.x; pointer.y = p.y; });
+cvs.addEventListener('pointerup', e => { if (pointer.down && performance.now() - _downT < 300 && Math.abs(pointer.x - _downX) < 24 && Math.abs(pointer.y - _downY) < 24) { _tapFlag = true; if (typeof onTap === 'function') onTap(pointer.x, pointer.y); } pointer.down = false; });
+cvs.addEventListener('pointercancel', () => { pointer.down = false; });
+cvs.addEventListener('touchmove', e => { e.preventDefault(); }, {passive:false});
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code.indexOf('Arrow') === 0 || e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', e => { keys[e.code] = false; });
+let player = null;
+let enemies = [];
+let obstacles = [];
+let bullets = [];
+let missiles = [];
+let items = [];
+let kills = 0;
+let shield = 0;
+let shotLevel = 1;
+let playerSpeed = 300;
+let score = 0;
+let gameOver = false;
+let playerHp = 10;
+let enemyHp = 10;
+let enemy = null;
+let leftPunchCool = 0;
+let rightPunchCool = 0;
+let punchAnimLeft = 0;
+let punchAnimRight = 0;
+let dodgeTimer = 0;
+let dodgeDir = 0;
+let isGuarding = false;
+let enemyAttackTimer = 1.6;
+let enemyAttackType = 0;
+let enemyActionState = 0;
+let enemyActionTimer = 0;
+let effectText = "";
+let effectTimer = 0;
+let hitFlashTimer = 0;
+function init() {
+  player = { x: 190, y: 550, w: 100, h: 100 };
+  enemy = { x: 140, y: 150, w: 200, h: 250, alive: true };
+  enemies = [enemy];
+  obstacles = [];
+  bullets = [];
+  missiles = [];
+  items = [];
+  kills = 0;
+  shield = 0;
+  shotLevel = 1;
+  playerSpeed = 300;
+  score = 0;
+  gameOver = false;
+  playerHp = 10;
+  enemyHp = 10;
+  leftPunchCool = 0;
+  rightPunchCool = 0;
+  punchAnimLeft = 0;
+  punchAnimRight = 0;
+  dodgeTimer = 0;
+  dodgeDir = 0;
+  isGuarding = false;
+  enemyAttackTimer = 1.6;
+  enemyAttackType = 0;
+  enemyActionState = 0;
+  enemyActionTimer = 0;
+  effectText = "";
+  effectTimer = 0;
+  hitFlashTimer = 0;
+}
+function update(dt) {
+  let s = dt / 1000;
+  if (effectTimer > 0) effectTimer -= s;
+  if (hitFlashTimer > 0) hitFlashTimer -= s;
+  if (leftPunchCool > 0) leftPunchCool -= s;
+  if (rightPunchCool > 0) rightPunchCool -= s;
+  if (punchAnimLeft > 0) punchAnimLeft -= s;
+  if (punchAnimRight > 0) punchAnimRight -= s;
+  if (dodgeTimer > 0) {
+    dodgeTimer -= s;
+    if (dodgeTimer <= 0) dodgeDir = 0;
+  }
+  if (gameOver) {
+    if (consumeTap()) init();
+    return;
+  }
+  handleInput();
+  updateEnemy(s);
+  updateTimers(s);
+  score = 10 - enemyHp;
+  kills = score;
+  if (playerHp <= 0 || enemyHp <= 0) {
+    gameOver = true;
+  }
+}
+function draw() {
+    drawBackground();
+    drawEnemy();
+    drawPlayerGloves();
+    drawUI();
+}
+function __gameState() {
+  return {
+    player: player,
+    enemies: enemies,
+    obstacles: obstacles,
+    bullets: bullets,
+    missiles: missiles,
+    items: items,
+    kills: kills,
+    shield: shield,
+    shotLevel: shotLevel,
+    playerSpeed: playerSpeed,
+    score: score,
+    gameOver: gameOver,
+    playerHp: playerHp,
+    enemyHp: enemyHp,
+    enemy: enemy
+  };
+}
+function handleInput() {
+  if (gameOver) {
+    if (consumeTap() || keys["Space"] || keys["Enter"]) {
+      init();
+    }
+    return;
+  }
+  let tap = consumeTap();
+  let tx = pointer ? pointer.x : -1;
+  let ty = pointer ? pointer.y : -1;
+  isGuarding = keys["ArrowDown"] || keys["KeyS"] || (pointer && pointer.down && ty > 650 && tx > 160 && tx < 320);
+  let leftInput = keys["ArrowLeft"] || keys["KeyA"] || (tap && tx < 160 && ty > 550);
+  let rightInput = keys["ArrowRight"] || keys["KeyD"] || (tap && tx > 320 && ty > 550);
+  let punchLeftInput = keys["KeyZ"] || (tap && tx < 240 && ty <= 550 && ty > 200);
+  let punchRightInput = keys["KeyX"] || (tap && tx >= 240 && ty <= 550 && ty > 200);
+
+  if (leftInput && dodgeTimer <= 0) {
+    dodgeDir = -1;
+    dodgeTimer = 0.3;
+  } else if (rightInput && dodgeTimer <= 0) {
+    dodgeDir = 1;
+    dodgeTimer = 0.3;
+  }
+
+  if (punchLeftInput && leftPunchCool <= 0) {
+    leftPunchCool = 0.3;
+    punchAnimLeft = 0.15;
+    checkPunchHit();
+  }
+  if (punchRightInput && rightPunchCool <= 0) {
+    rightPunchCool = 0.3;
+    punchAnimRight = 0.15;
+    checkPunchHit();
+  }
+}
+function updateEnemy(dt) {
+  if (gameOver) return;
+  let sec = dt / 1000;
+  if (enemyActionState === 0) {
+    enemyAttackTimer -= sec;
+    if (enemyAttackTimer <= 0) {
+      enemyAttackType = rand(0, 1) < 0.5 ? 1 : 2;
+      enemyActionState = 1;
+      enemyActionTimer = 0.6;
+    }
+  } else if (enemyActionState === 1) {
+    enemyActionTimer -= sec;
+    if (enemyActionTimer <= 0) {
+      let isBlocked = isGuarding || dodgeDir === enemyAttackType;
+      if (!isBlocked) {
+        playerHp = Math.max(0, playerHp - 1);
+        hitFlashTimer = 0.2;
+        if (playerHp <= 0) {
+          gameOver = true;
+        }
+      }
+      enemyActionState = 2;
+      enemyActionTimer = 0.4;
+    }
+  } else if (enemyActionState === 2) {
+    enemyActionTimer -= sec;
+    if (enemyActionTimer <= 0) {
+      enemyActionState = 0;
+      enemyAttackTimer = rand(1.6, 2.4);
+      enemyAttackType = 0;
+    }
+  }
+}
+function updateTimers(dt) {
+  let sec = dt / 1000;
+  if (leftPunchCool > 0) {
+    leftPunchCool -= sec;
+    if (leftPunchCool < 0) leftPunchCool = 0;
+  }
+  if (rightPunchCool > 0) {
+    rightPunchCool -= sec;
+    if (rightPunchCool < 0) rightPunchCool = 0;
+  }
+  if (punchAnimLeft > 0) {
+    punchAnimLeft -= sec;
+    if (punchAnimLeft < 0) punchAnimLeft = 0;
+  }
+  if (punchAnimRight > 0) {
+    punchAnimRight -= sec;
+    if (punchAnimRight < 0) punchAnimRight = 0;
+  }
+  if (dodgeTimer > 0) {
+    dodgeTimer -= sec;
+    if (dodgeTimer <= 0) {
+      dodgeTimer = 0;
+      dodgeDir = 0;
+    }
+  }
+  if (effectTimer > 0) {
+    effectTimer -= sec;
+    if (effectTimer <= 0) {
+      effectTimer = 0;
+      effectText = "";
+    }
+  }
+  if (hitFlashTimer > 0) {
+    hitFlashTimer -= sec;
+    if (hitFlashTimer < 0) hitFlashTimer = 0;
+  }
+}
+function drawBackground() {
+  ctx.fillStyle = "#111122";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#222244";
+  ctx.fillRect(0, H / 2, W, H / 2);
+  ctx.strokeStyle = "#444488";
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(0, H / 2);
+  ctx.lineTo(W / 2, H / 2 - 50);
+  ctx.lineTo(W, H / 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(W / 2 - 100, H / 2);
+  ctx.lineTo(W / 2 - 150, H);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(W / 2 + 100, H / 2);
+  ctx.lineTo(W / 2 + 150, H);
+  ctx.stroke();
+  ctx.fillStyle = "#331111";
+  ctx.fillRect(0, H - 120, W, 120);
+  ctx.strokeStyle = "#662222";
+  ctx.lineWidth = 6;
+  ctx.strokeRect(0, H - 120, W, 120);
+}
+function drawEnemy() {
+    if (enemies.length > 0) {
+        enemy = enemies[0];
+        let x = W / 2;
+        let y = H / 2;
+        let w = 100;
+        let h = 200;
+        ctx.fillStyle = 'gray';
+        ctx.fillRect(x, y, w, h);
+        if (enemyActionState === 1) {
+            // 予備動作
+            ctx.fillStyle = 'red';
+            ctx.fillRect(x - 20, y - 20, 20, 20);
+        } else if (enemyActionState === 2) {
+            // 被弾時ののけぞり
+            ctx.fillStyle = 'blue';
+            ctx.fillRect(x + 20, y - 20, 20, 20);
+        }
+    }
+}
+function drawPlayerGloves() {
+  ctx.save();
+  if (dodgeTimer > 0) {
+    if (dodgeDir === 1) {
+      ctx.translate(W / 2, H / 2);
+      ctx.rotate(-0.2);
+    } else {
+      ctx.translate(W / 2, H / 2);
+      ctx.rotate(0.2);
+    }
+  }
+  ctx.fillStyle = 'white';
+  ctx.fillRect(W / 2 - 50, H - 100, 100, 50);
+  if (punchAnimLeft > 0) {
+    ctx.fillStyle = 'red';
+    ctx.fillRect(W / 2 - 75, H - 100, 25, 50);
+  }
+  if (punchAnimRight > 0) {
+    ctx.fillStyle = 'red';
+    ctx.fillRect(W / 2 + 50, H - 100, 25, 50);
+  }
+  ctx.restore();
+}
+function drawUI() {
+  ctx.fillStyle = 'black';
+  ctx.font = '24px Arial';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(`Player HP: ${playerHp}`, 10, 10);
+  ctx.fillText(`Enemy HP: ${enemyHp}`, 10, 40);
+  ctx.textAlign = 'right';
+  ctx.fillText(`Score: ${score}`, W - 10, 10);
+  if (gameOver) {
+    ctx.font = '48px Arial';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    if (playerHp > 0) {
+      ctx.fillText('WIN', W / 2, H / 2);
+    } else {
+      ctx.fillText('LOSE', W / 2, H / 2);
+    }
+  }
+  if (effectText !== '') {
+    ctx.font = '36px Arial';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(effectText, W / 2, H / 2 + 50);
+  }
+  ctx.fillStyle = 'rgba(255, 0, 0, 0.5)';
+  ctx.fillRect(10, H - 30, playerHp * 20, 20);
+  ctx.fillRect(10, H - 60, enemyHp * 20, 20);
+  ctx.fillStyle = 'black';
+  ctx.fillRect(W - 120, H - 60, 100, 40);
+  ctx.fillRect(W - 120, H - 110, 100, 40);
+  ctx.fillStyle = 'white';
+  ctx.font = '24px Arial';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('Punch', W - 60, H - 45);
+  ctx.fillText('Guard', W - 60, H - 95);
+}
+function checkPunchHit() {
+    if (enemy && enemyHp > 0) {
+        if (punchAnimLeft > 0 && hit(enemy, { x: 100, y: 300, w: 50, h: 50 })) {
+            enemyHp -= 1;
+            score = 10 - enemyHp;
+            punchAnimLeft = 0;
+            hitFlashTimer = 10;
+        }
+        if (punchAnimRight > 0 && hit(enemy, { x: 330, y: 300, w: 50, h: 50 })) {
+            enemyHp -= 1;
+            score = 10 - enemyHp;
+            punchAnimRight = 0;
+            hitFlashTimer = 10;
+        }
+    }
+}
+/* GAME_CONTRACT: if the game did not define window.__gameState itself,
+   expose a read-only fallback so deterministic probes can read
+   player/enemies/obstacles/score/gameOver from outside. */
+if (typeof window.__gameState !== 'function') {
+  window.__gameState = function () {
+    try {
+      return {
+        player: (typeof player !== 'undefined' ? player : null),
+        enemies: (typeof enemies !== 'undefined' ? enemies : []),
+        obstacles: (typeof obstacles !== 'undefined' ? obstacles : []),
+        bullets: (typeof bullets !== 'undefined' ? bullets : (typeof shurikens !== 'undefined' ? shurikens : [])),
+        missiles: (typeof missiles !== 'undefined' ? missiles : []),
+        items: (typeof items !== 'undefined' ? items : []),
+        kills: (typeof kills !== 'undefined' ? kills : undefined),
+        shield: (typeof shield !== 'undefined' ? shield : undefined),
+        shotLevel: (typeof shotLevel !== 'undefined' ? shotLevel : undefined),
+        playerSpeed: (typeof playerSpeed !== 'undefined' ? playerSpeed : undefined),
+        score: (typeof score !== 'undefined' ? score : undefined),
+        gameOver: (typeof gameOver !== 'undefined' ? gameOver : undefined)
+      };
+    } catch (e) { return null; }
+  };
+}
+if (typeof init === 'function') init();
+let _last = 0;
+function _loop(ts){ const dt = Math.min(50, (ts - _last) || 16.7); _last = ts; if (typeof update === 'function') update(dt); if (typeof draw === 'function') draw(); requestAnimationFrame(_loop); }
+requestAnimationFrame(_loop);
+</script>
+</body></html>
