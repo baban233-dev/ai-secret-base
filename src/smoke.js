@@ -18,6 +18,14 @@ global.document = { getElementById: () => elStub(), querySelector: () => elStub(
 // getElementById('canvas') 系は canvas スタブを返すよう差し替え
 const _el = global.document.getElementById;
 global.document.getElementById = (id) => { const e = _el(id); e.getContext = () => ctxStub; e.width = 480; e.height = 800; return e; };
+// Image stub (2026-12-07): browsers provide Image; the headless stub must too,
+// otherwise games that draw with drawImage fail the smoke test spuriously.
+global.Image = class {
+  constructor() { this.complete = true; this.naturalWidth = 663; this.naturalHeight = 293; this.onload = null; this.onerror = null; }
+  set src(v) { this._src = v; if (this.onload) { try { this.onload(); } catch (e) {} } }
+  get src() { return this._src; }
+  addEventListener(n, f) { if (n === 'load') this.onload = f; if (n === 'error') this.onerror = f; }
+};
 global.window = { addEventListener: () => {}, innerWidth: 480, innerHeight: 800 };
 global.innerWidth = 480; global.innerHeight = 800;
 global.addEventListener = () => {};

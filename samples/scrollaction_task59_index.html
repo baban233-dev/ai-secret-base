@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>game</title>
+<style>
+html,body{margin:0;padding:0;background:#111;height:100%;overflow:hidden}
+#game{display:block;width:100%;height:auto;max-height:100vh;margin:0 auto;background:#222;touch-action:none}
+</style></head><body>
+<canvas id="game" width="480" height="800"></canvas>
+<script>
+"use strict";
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+const W = 480, H = 800;
+const keys = {};
+const pointer = {down:false, x:W/2, y:H/2};
+let _tapFlag = false, _downT = 0, _downX = 0, _downY = 0;
+function consumeTap(){ const t = _tapFlag; _tapFlag = false; return t; }
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function rand(a,b){ return a + Math.random()*(b-a); }
+function hit(a,b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+function _toGame(e){ const r = cvs.getBoundingClientRect(); return { x:(e.clientX - r.left) * W / r.width, y:(e.clientY - r.top) * H / r.height }; }
+cvs.addEventListener('pointerdown', e => { e.preventDefault(); const p = _toGame(e); pointer.down = true; pointer.x = p.x; pointer.y = p.y; _downT = performance.now(); _downX = p.x; _downY = p.y; });
+cvs.addEventListener('pointermove', e => { const p = _toGame(e); pointer.x = p.x; pointer.y = p.y; });
+cvs.addEventListener('pointerup', e => { if (pointer.down && performance.now() - _downT < 300 && Math.abs(pointer.x - _downX) < 24 && Math.abs(pointer.y - _downY) < 24) { _tapFlag = true; if (typeof onTap === 'function') onTap(pointer.x, pointer.y); } pointer.down = false; });
+cvs.addEventListener('pointercancel', () => { pointer.down = false; });
+cvs.addEventListener('touchmove', e => { e.preventDefault(); }, {passive:false});
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code.indexOf('Arrow') === 0 || e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', e => { keys[e.code] = false; });
+const PLAYER_W = 48;
+const PLAYER_H = 64;
+const PLAYER_JUMP_V = 900;
+const PLAYER_MOVE_SPEED = 200;
+const GRAVITY = 2500;
+const SCROLL_SPEED = 120;
+const ENEMY_W = 56;
+const ENEMY_H = 56;
+const ENEMY_SPEED = 150;
+const ENEMY_SPAWN_INTERVAL = 2000; // ms
+const OBSTACLE_W = 80;
+const OBSTACLE_H = 20;
+const OBSTACLE_SPAWN_INTERVAL = 3500; // ms
+const MAX_OBSTACLES = 3;
+const SCORE_PER_ENEMY = 100;
+let player = { x: 0, y: 0, vy: 0, width: PLAYER_W, height: PLAYER_H, onGround: false };
+let enemies = [];
+let obstacles = [];
+let scrollOffset = 0;
+let enemySpawnTimer = 0;
+let obstacleSpawnTimer = 0;
+let score = 0;
+let gameOver = false;
+function init(){
+    player.x=0;
+    player.y=H-PLAYER_H;
+    player.vy=0;
+    player.onGround=true;
+    enemies=[];
+    obstacles=[];
+    scrollOffset=0;
+    enemySpawnTimer=0;
+    obstacleSpawnTimer=0;
+    score=0;
+    gameOver=false;
+}
+function update(dt) {
+  if (gameOver) {
+    if (consumeTap()) {
+      resetGame();
+    }
+    return;
+  }
+  let s = dt / 1000;
+  scrollOffset += SCROLL_SPEED * s;
+  consumeInput(s);
+  player.vy += GRAVITY * s;
+  player.y += player.vy * s;
+  let groundY = 700 - PLAYER_H;
+  let o = false;
+  for (let i = 0; i < obstacles.length; i++) {
+    if (player.x + PLAYER_W > obstacles[i].x && player.x < obstacles[i].x + OBSTACLE_W) {
+      o = true;
+    }
+  }
+  if (!o && player.y >= groundY) {
+    player.y = groundY;
+    player.vy = 0;
+    player.onGround = true;
+  }
+  if (player.y > 800) {
+    gameOver = true;
+  }
+  enemySpawnTimer += dt;
+  if (enemySpawnTimer >= ENEMY_SPAWN_INTERVAL) {
+    enemySpawnTimer = 0;
+    spawnEnemy();
+  }
+  obstacleSpawnTimer += dt;
+  if (obstacleSpawnTimer >= OBSTACLE_SPAWN_INTERVAL) {
+    obstacleSpawnTimer = 0;
+    spawnObstacle();
+  }
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    enemies[i].x -= (SCROLL_SPEED + ENEMY_SPEED) * s;
+    if (enemies[i].x < -200) {
+      enemies.splice(i, 1);
+    }
+  }
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    obstacles[i].x -= SCROLL_SPEED * s;
+    if (obstacles[i].x < -200) {
+      obstacles.splice(i, 1);
+    }
+  }
+  handleCollision();
+}
+function draw() {
+  ctx.fillStyle = '#33ccff';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#228822';
+  let groundY = H - 100;
+  ctx.fillRect(0, groundY, W, 100);
+  ctx.fillStyle = '#553311';
+  for (let o of obstacles) {
+    ctx.fillRect(o.x, groundY, o.width, o.height);
+  }
+  ctx.fillStyle = '#ff3333';
+  for (let e of enemies) {
+    ctx.fillRect(e.x, e.y, e.width, e.height);
+  }
+  ctx.fillStyle = '#ffff33';
+  ctx.fillRect(player.x, player.y, player.width, player.height);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '24px sans-serif';
+  ctx.fillText('SCORE: ' + score, 20, 40);
+  if (gameOver) {
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '48px sans-serif';
+    ctx.fillText('GAME OVER', W / 2 - 130, H / 2 - 20);
+    ctx.font = '20px sans-serif';
+    ctx.fillText('Tap to Restart', W / 2 - 65, H / 2 + 30);
+  }
+}
+function spawnEnemy() {
+  enemies.push({ x: W, y: 644, width: ENEMY_W, height: ENEMY_H, alive: true });
+}
+function spawnObstacle() {
+  if (obstacles.length < MAX_OBSTACLES) {
+    obstacles.push({
+      x: W,
+      y: H - 100,
+      width: OBSTACLE_W,
+      height: OBSTACLE_H
+    });
+  }
+}
+function handleCollision() {
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    let e = enemies[i];
+    if (!e.alive) continue;
+    if (player.x < e.x + e.width && player.x + player.width > e.x && player.y < e.y + e.height && player.y + player.height > e.y) {
+      if (player.vy > 0 && player.y + player.height < e.y + 14) {
+        enemies.splice(i, 1);
+        score += 100;
+        player.vy = -630;
+      } else {
+        gameOver = true;
+      }
+    }
+  }
+}
+function resetGame() {
+  player.x = 100;
+  player.y = H - 150 - PLAYER_H;
+  player.vy = 0;
+  player.onGround = false;
+  enemies = [];
+  obstacles = [];
+  scrollOffset = 0;
+  enemySpawnTimer = 0;
+  obstacleSpawnTimer = 0;
+  score = 0;
+  gameOver = false;
+}
+function consumeInput() {
+  if (gameOver) {
+    if (consumeTap()) {
+      resetGame();
+    }
+    return;
+  }
+  if (consumeTap() && player.onGround) {
+    player.vy = -PLAYER_JUMP_V;
+    player.onGround = false;
+  }
+  if (pointer.down) {
+    if (pointer.x < W / 2) {
+      player.x -= PLAYER_MOVE_SPEED * (1 / 60);
+    } else {
+      player.x += PLAYER_MOVE_SPEED * (1 / 60);
+    }
+  }
+  if (keys['ArrowLeft'] || keys['a']) {
+    player.x -= PLAYER_MOVE_SPEED * (1 / 60);
+  }
+  if (keys['ArrowRight'] || keys['d']) {
+    player.x += PLAYER_MOVE_SPEED * (1 / 60);
+  }
+  player.x = clamp(player.x, 0, W - player.width);
+}
+if (typeof init === 'function') init();
+let _last = 0;
+function _loop(ts){ const dt = Math.min(50, (ts - _last) || 16.7); _last = ts; if (typeof update === 'function') update(dt); if (typeof draw === 'function') draw(); requestAnimationFrame(_loop); }
+requestAnimationFrame(_loop);
+</script>
+</body></html>

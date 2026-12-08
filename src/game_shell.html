@@ -28,6 +28,29 @@ cvs.addEventListener('touchmove', e => { e.preventDefault(); }, {passive:false})
 addEventListener('keydown', e => { keys[e.code] = true; if (e.code.indexOf('Arrow') === 0 || e.code === 'Space') e.preventDefault(); });
 addEventListener('keyup', e => { keys[e.code] = false; });
 /*__GAME_CODE__*/
+/* GAME_CONTRACT: if the game did not define window.__gameState itself,
+   expose a read-only fallback so deterministic probes can read
+   player/enemies/obstacles/score/gameOver from outside. */
+if (typeof window.__gameState !== 'function') {
+  window.__gameState = function () {
+    try {
+      return {
+        player: (typeof player !== 'undefined' ? player : null),
+        enemies: (typeof enemies !== 'undefined' ? enemies : []),
+        obstacles: (typeof obstacles !== 'undefined' ? obstacles : []),
+        bullets: (typeof bullets !== 'undefined' ? bullets : (typeof shurikens !== 'undefined' ? shurikens : [])),
+        missiles: (typeof missiles !== 'undefined' ? missiles : []),
+        items: (typeof items !== 'undefined' ? items : []),
+        kills: (typeof kills !== 'undefined' ? kills : undefined),
+        shield: (typeof shield !== 'undefined' ? shield : undefined),
+        shotLevel: (typeof shotLevel !== 'undefined' ? shotLevel : undefined),
+        playerSpeed: (typeof playerSpeed !== 'undefined' ? playerSpeed : undefined),
+        score: (typeof score !== 'undefined' ? score : undefined),
+        gameOver: (typeof gameOver !== 'undefined' ? gameOver : undefined)
+      };
+    } catch (e) { return null; }
+  };
+}
 if (typeof init === 'function') init();
 let _last = 0;
 function _loop(ts){ const dt = Math.min(50, (ts - _last) || 16.7); _last = ts; if (typeof update === 'function') update(dt); if (typeof draw === 'function') draw(); requestAnimationFrame(_loop); }

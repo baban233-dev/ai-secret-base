@@ -1,0 +1,82 @@
+{
+  "patterns": [
+    {
+      "pattern_id": "P1",
+      "name": "hit_width_height",
+      "description": "hit() is {x,y,w,h}-only; width/height objects always miss",
+      "count": 0,
+      "last_seen": null
+    },
+    {
+      "pattern_id": "P2",
+      "name": "undeclared_name",
+      "description": "name used without any declaration (invented names)",
+      "count": 3,
+      "last_seen": "2026-12-06T22:19:01"
+    },
+    {
+      "pattern_id": "P3",
+      "name": "enemy_flag_active",
+      "description": "enemy alive flag must be `alive`, not `active`",
+      "count": 0,
+      "last_seen": null
+    },
+    {
+      "pattern_id": "P4",
+      "name": "enemy_floating",
+      "description": "spawned enemy y must equal ground_top(700) - enemy height",
+      "count": 0,
+      "last_seen": null
+    },
+    {
+      "pattern_id": "P5",
+      "name": "helper_arity_nan",
+      "description": "known helper called with wrong argument count (rand/clamp/hit) or a coordinate literal NaN: coordinates can become NaN and the object is drawn nowhere and can never be hit",
+      "count": 0,
+      "last_seen": null
+    },
+    {
+      "pattern_id": "P6",
+      "name": "function_size",
+      "description": "one function must fit in 1,900 chars (target 1,700); oversized functions (drawing, collision, ...) must be split into several smaller functions and rebuilt",
+      "count": 0,
+      "last_seen": null
+    },
+    {
+      "pattern_id": "P7",
+      "name": "write_only_state",
+      "description": "effect-state variable written by gameplay code but never read by gameplay code (assignments, init, the __gameState exposure and HUD/display reads do not count): the effect is not connected to the game (task65: shotLevel/playerSpeed)",
+      "count": 0,
+      "last_seen": null
+    }
+  ],
+  "failures": [
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: spawnTimer",
+      "function": "update",
+      "task_id": 65,
+      "at": "2026-12-06T22:19:01"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: shootTimer",
+      "function": "handleInput",
+      "task_id": 65,
+      "at": "2026-12-06T22:19:01"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: item",
+      "function": "spawnPowerup",
+      "task_id": 65,
+      "at": "2026-12-06T22:19:01"
+    }
+  ]
+}

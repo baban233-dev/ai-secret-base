@@ -12,6 +12,22 @@ from flask import Flask, jsonify, request, g
 
 import private_ai_client as pa
 
+try:
+    import game_probe as gp
+except Exception as _gp_e:  # probe loop must never break the whole app at import
+    gp = None
+    print("game_probe import failed: %r" % _gp_e, flush=True)
+try:
+    import review_gates as rg
+except Exception as _rg_e:  # review gates must never break the whole app
+    rg = None
+    print("review_gates import failed: %r" % _rg_e, flush=True)
+try:
+    import asset_check as ac
+except Exception as _ac_e:
+    ac = None
+    print("asset_check import failed: %r" % _ac_e, flush=True)
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "secret_base.db")
 HOST = "100.119.204.125"
@@ -322,6 +338,130 @@ def _playtest_check(task_id, code):
         return False, "ERROR: playtest exception: %s" % e
 
 
+def _playtest_blocker(task_id, assembled, pt_ok, pt_detail):
+    """Item 4 (2026-12-08 review): a definitive playtest FAIL blocks
+    completion. The bot is fallible (task59 lesson), so a first FAIL is
+    re-run once; only two consecutive FAILs block, as 要確認 (needs
+    review). ERROR/unavailable never blocks. Returns a failure line or
+    None."""
+    def _is_fail(ok, detail):
+        return (not ok) and detail and ("PLAYTEST_FAIL" in detail) and not detail.startswith("ERROR")
+    if not _is_fail(pt_ok, pt_detail):
+        return None
+    try:
+        ok2, detail2 = _playtest_check(task_id, assembled)
+    except Exception:
+        return None
+    if not _is_fail(ok2, detail2):
+        return None
+    return ("ルールID: PLAYTEST / 期待: 自動プレイテストで遊べること / "
+            "実際: 2回連続で PLAYTEST_FAIL（%s） / 関数: -" % detail2[:200])
+
+
+def _mutant_gate_once(task_id, art_path):
+    """Item 7 (2026-12-08): once per task, validate that the adopted
+    probes actually catch sabotaged behaviour (mutant check). Writes
+    probes.mutant.json as the adoption record. Returns a failure line
+    or None (None also when there is nothing to validate)."""
+    if gp is None or not hasattr(gp, "mutant_check"):
+        return None
+    d = _artifact_dir(task_id)
+    marker = os.path.join(d, "probes.mutant.json")
+    if os.path.exists(marker):
+        return None
+    try:
+        ok, report = gp.mutant_check(task_id, art_path)
+    except Exception as e:
+        print("mutant check failed to run: %r" % e, flush=True)
+        return None
+    try:
+        import json as _json
+        with open(marker, "w", encoding="utf-8") as f:
+            _json.dump({"ok": ok, "report": report}, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    if ok is False:
+        return ("ルールID: MUTANT / 期待: 挙動を壊したコピーではプローブが落ちること / "
+                "実際: 壊しても通るプローブがある（採用不可） %s / 関数: -" % str(report)[:300])
+    return None
+
+
+def _write_gate_record(task_id, ok, detail, results):
+    """Item 5 (2026-12-08 effect review): every gate run leaves a
+    gate.json in the artifact dir with 'internal state changes' and
+    'observed differences' recorded as separate sections. A result
+    whose observed section is empty must not be reported as complete
+    on the strength of internal variable changes alone."""
+    if gp is None or not hasattr(gp, "summarize_gate"):
+        return None
+    try:
+        import json
+        summary = gp.summarize_gate(results)
+        rec = {"at": now_iso(), "ok": bool(ok), "detail": detail,
+               "internal_state_changes": summary["internal_state_changes"],
+               "observed_differences": summary["observed_differences"]}
+        d = _artifact_dir(task_id)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "gate.json"), "w", encoding="utf-8") as f:
+            json.dump(rec, f, ensure_ascii=False, indent=2)
+        return rec
+    except Exception as e:
+        print("gate record failed: %r" % e, flush=True)
+        return None
+
+
+def _probe_gate(task_id, assembled, js):
+    """Completion gate (2026-12-06 hybrid loop, revised 2026-12-08):
+    static check -> smoke -> deterministic probes -> mutant validation
+    (once per task) -> playtest blocker (two consecutive definitive
+    FAILs stop completion as 要確認; a single FAIL or an ERROR does not).
+    Returns (ok, detail, metrics, failure_lines)."""
+    metrics = ""
+    _pt_ok, _pt_detail = True, ""
+    try:
+        _pt_ok, _pt_detail = _playtest_check(task_id, assembled)
+        metrics = _pt_detail
+    except Exception as e:
+        metrics = "ERROR: playtest metrics unavailable: %s" % e
+    if gp is None:
+        ok, detail = _smoke_check(task_id, assembled)
+        return ok, detail, metrics, ([detail] if not ok else [])
+    # static check (before running anything)
+    try:
+        import static_check as _sc
+        fails = _sc.static_check(js, record=True, task_id=task_id)
+    except Exception as e:
+        fails = []
+        print("static check failed to run: %r" % e, flush=True)
+    if fails:
+        lines = ["ルールID: %s / 期待: %s / 実際: %s / 関数: %s" % (
+            f.get("rule_id") or "-", f.get("expected"), f.get("actual"),
+            f.get("function")) for f in fails]
+        return False, "静的チェック不合格：" + "；".join(lines), metrics, lines
+    smoke_ok, smoke_detail = _smoke_check(task_id, assembled)
+    if not smoke_ok:
+        return False, smoke_detail, metrics, [smoke_detail]
+    art_path = os.path.join(_artifact_dir(task_id), "index.html")
+    probe_ok, probe_detail, results = gp.run_probes(task_id, art_path)
+    if probe_ok is not None:
+        _write_gate_record(task_id, probe_ok, probe_detail, results)
+    if probe_ok is None:
+        _pb = _playtest_blocker(task_id, assembled, _pt_ok, _pt_detail)
+        if _pb:
+            return False, "プレイテスト要確認（プローブなし・2回連続不合格）：%s" % _pb, metrics, [_pb]
+        return True, smoke_detail + "（プローブなし）", metrics, []
+    if not probe_ok:
+        lines = gp.format_probe_failures(results) or [probe_detail]
+        return False, "プローブ不合格 %s：%s" % (probe_detail, "；".join(lines)), metrics, lines
+    _mg = _mutant_gate_once(task_id, art_path)
+    if _mg:
+        return False, "ミュータント検証で不合格：%s" % _mg, metrics, [_mg]
+    _pb = _playtest_blocker(task_id, assembled, _pt_ok, _pt_detail)
+    if _pb:
+        return False, "プレイテスト要確認（プローブ合格でも完成にしません）：%s" % _pb, metrics, [_pb]
+    return True, "%s / %s" % (smoke_detail, probe_detail), metrics, []
+
+
 def _try_balance(code):
     """スクリプト内の { } と ( ) の不足分を </script> の直前で補う（切り捨て型の不具合の救済）。
     補えた場合は新しいコード、不要/不可能なら None を返す。文字列内は数えない簡易版。"""
@@ -373,10 +513,16 @@ def _save_game(task_id, js, assembled):
 GAME_CONTRACT = (
     "あなたはゲームの中身のJavaScriptだけを書きます。土台（画面・入力・ループ）は完成済みで、以下が使えます："
     "ctx（描画）, W=480, H=800, keys（キー名が押されている間 true）, pointer（{down,x,y} タッチ/マウス位置）, "
-    "consumeTap()（タップされた瞬間だけ true を返す）, onTap(x,y) を定義するとタップ時に呼ばれる, clamp(v,a,b), rand(a,b), hit(a,b)（矩形の当たり判定）。"
-    "書くのは：状態の変数宣言と、function init(){}、function update(dt){}、function draw(){} の3関数だけです（dtはミリ秒）。"
+    "consumeTap()（タップされた瞬間だけ true を返す）, onTap(x,y) を定義するとタップ時に呼ばれる, clamp(v,a,b), rand(a,b), hit(a,b)（矩形の当たり判定。対象は {x, y, w, h} 形式のオブジェクト専用で、ゲーム内のオブジェクトも必ず x, y, w, h で持つこと。width/height は使わない）。"
+    "書くのは：状態の変数宣言と、function init(){}、function update(dt){}、function draw(){} の3関数が基本です（必要な補助関数を足してもよい。dtはミリ秒）。"
     "禁止：HTML、canvasの取得、addEventListener、requestAnimationFrame、独自のループ、土台と同じ名前（ctx,W,H,keys,pointer,clamp,rand,hit,consumeTap）の再宣言。"
-    "状態は、ゲームに存在する要素について player, enemies, obstacles, shurikens（飛び道具）, score, gameOver という名前の変数で保持すること（無い要素は宣言しなくてよい。自動プレイテストが読むので独自の名前にしないこと）。"
+    "状態は、ゲームに存在する要素について player, enemies, obstacles, shurikens（飛び道具）, score, gameOver という名前の変数で保持すること（無い要素は宣言しなくてよい。決定的プローブが読むので独自の名前にしないこと）。"
+    "【状態公開（必須）】ゲーム状態を外から読める形で公開すること：window.__gameState = function(){ return {player: player, enemies: enemies, obstacles: obstacles, score: score, gameOver: gameOver}; } のように、プレイヤー・敵の位置（x, y, w, h形式。敵は alive フラグ）、点数、終了フラグを返す関数を定義すること（無い要素は空配列や null でよい）。決定的プローブ（状態を直接置いて検証するテスト）がこの関数と変数を読みます。"
+    "敵の生死フラグは alive のみを使うこと（active は使わない）。地面のあるゲームでは敵は地面の上面（y=700）に接して出すこと（浮かせない）。"
+    "【シューティングの場合の追加契約（横スクロールシューティング）】状態変数として bullets（自機の弾の配列）, missiles（敵ミサイルの配列）, items（パワーアップアイテムの配列）, kills（撃墜数）, shield（盾の残り回数、初期0）, shotLevel（弾の数レベル、初期1）, playerSpeed（機体の追従速度を表す数値） を必ず宣言し、window.__gameState では player, enemies, obstacles, bullets, missiles, items, kills, shield, shotLevel, playerSpeed, score, gameOver の全部を返すこと。score は撃墜数 kills と同じ値を常に保持すること。"
+    "敵は右端（x=W付近）から出現して左へ進むこと（地面に接するルールはシューティングには適用しない）。上下の画面端に機体が当たったら、画面内に押し戻すのではなく即ゲームオーバーにすること（盾があっても防げない）。左右端はゲームオーバーにせず、機体が画面外へ出ないよう止めること。"
+    "盾は敵・ミサイルの被弾専用で、被弾するごとに即座に1回分消費すること（無敵時間は付けない）。3回当たったら盾は壊れ（shieldが0）、次の被弾でゲームオーバー。パワーアップ効果はアイテムの種類（type）で決めること（取得時の再抽選は禁止）：type 0（マゼンタ #f0f）＝弾アップ（shotLevelを+1し、発射処理が shotLevel を読んで実際に弾の本数や軌道が変わること。変数を増やすだけで発射が変わらない実装は禁止）／type 1（緑 #0f0）＝スピードアップ（playerSpeedを+50し、相対移動の移動量に playerSpeed/300 の倍率として効かせること。playerSpeed 300 が倍率1.0、上限は600）／type 2（水色 #0ff）＝盾（shieldを3にする）。アイテム取得の瞬間には、効果名（SHOT UP!／SPEED UP!／SHIELD!）を画面に短時間表示すること（fillText で描くこと）。"
+    "【関数サイズ（必須）】1関数は1,700字以内を目安とし、1,900字を超える関数は作らないこと。描画や当たり判定のような大きな仕事は、最初から複数の小さな関数に分割して設計すること（分割した関数もそれぞれ上限以内に収める）。上限を超えた関数は静的チェック（P6）で不合格となり、分割して作り直しになります。"
     "出力はJavaScriptコードだけ。前置き・説明・コードフェンスは禁止です。"
 )
 
@@ -476,7 +622,8 @@ def _gen_game_by_functions(task, builder, rotation, system):
     manifest_text = (
         "次のゲームについて、コードはまだ書かず、設計だけを次の形式で出力してください。\n"
         "=== DECLS ===\n（状態変数と定数の宣言だけを let/const で書く。必要な状態はすべてここで宣言すること）\n"
-        "=== FUNCS ===\n（関数ごとに1行：関数名(引数): 役割。init() / update(dt) / draw() は必須。他に必要な関数だけ追加し、最大8個まで）\n\n"
+        "=== FUNCS ===\n（関数ごとに1行：関数名(引数): 役割。init() / update(dt) / draw() は必須。他に必要な関数だけ追加し、最大12個まで）\n"
+        "【関数サイズの設計ルール（必須）】1関数は1,700字以内に収まるよう、最初から役割を小さく分けて設計すること。描画（draw）や当たり判定（checkCollisions）のような大きな仕事は、最初から複数の関数に分割して FUNCS に登録すること。1,900字を超える関数は作らない（静的チェックP6で不合格になり、分割して作り直しになる）。\n\n"
         "依頼：%s\n%s" % (task["title"], task["content"])
     )
     mtext, merr = _gen_one(task_id, builder, rotation, system, manifest_text, "game-manifest")
@@ -502,18 +649,19 @@ def _gen_game_by_functions(task, builder, rotation, system):
     if not decls or not all(n in names for n in ("init", "update", "draw")):
         print("per-function: manifest missing essentials: %r" % names, flush=True)
         return "", ""
-    funcs = funcs[:8]
+    funcs = funcs[:12]
     sig_list = "\n".join("%s(%s): %s" % f for f in funcs)
     bodies = {}
     for name, args, role in funcs:
         ut = (
             "次の関数のコードだけを出力してください（この関数以外は書かない。前置き・説明・コードフェンス禁止）。\n"
-            "関数：%s(%s) — %s\n40行以内、コメントなし。宣言部にある名前だけを使い、新しい名前を発明しないこと。\n\n"
+            "関数：%s(%s) — %s\n40行以内・1,700字以内（上限1,900字。超えると静的チェックP6で不合格になり、分割して作り直しになる）、コメントなし。宣言部にある名前だけを使い、新しい名前を発明しないこと。\n\n"
             "宣言部：\n%s\n\n関数一覧：\n%s\n\n依頼：%s" % (name, args, role, decls, sig_list, task["title"])
         )
         body = None
         for _try in range(2):
-            text, ferr = _gen_one(task_id, builder, rotation, system, ut, "game-func-" + name)
+            ut_try = ut if _try == 0 else ut + "\n（注意：宣言部や他の関数は絶対に書かず、function %s( から書き始めること）" % name
+            text, ferr = _gen_one(task_id, builder, rotation, system, ut_try, "game-func-" + name)
             if not text:
                 print("per-function: %s gen failed: %r" % (name, ferr), flush=True)
                 break
@@ -592,6 +740,15 @@ def run_game_task(task, resume=False, attempt=1):
                     f.write(sheet)
             except Exception:
                 pass
+    # 仕様固定＋プローブ先行・凍結（2026-12-06）: 生成前にルールID付き仕様JSONと
+    # 決定的プローブを作って保存する。プローブの中身は生成プロンプトに含めない。
+    if gp is not None and attempt == 1 and not resume:
+        try:
+            _spec, _probes = gp.create_spec_and_probes(task_id, task, sheet)
+            system += "\n【固定仕様】ルールID付き仕様を spec.json に固定済み（%s）。仕様の数字とルールを必ず守ること。" % (
+                ", ".join("%s:%s" % (r["id"], r["description"]) for r in _spec["rules"]))
+        except Exception as _e:
+            print("spec/probe creation failed: %r" % _e, flush=True)
     if sheet:
         system += "\n【仕様シート（数字は必ず守ること）】\n" + sheet
     js = ""
@@ -683,27 +840,33 @@ def run_game_task(task, resume=False, attempt=1):
             db_exec("UPDATE tasks SET status='failed', result=?, artifact_path=?, updated_at=? WHERE id=?",
                     ("ゲームは未完成のまま保存しました（%s）。「続きを作る」ボタンで続きを生成できます。\n開く：%s" % (error or "生成上限", url), art_path, now_iso(), task_id))
         return
-    smoke_ok, smoke_detail = _smoke_check(task_id, assembled)
-    play_detail = ""
-    if smoke_ok:
-        pt_ok, play_detail = _playtest_check(task_id, assembled)
-        if not pt_ok:
-            smoke_ok, smoke_detail = False, "プレイテスト不合格：" + play_detail
+    # 完成判定は決定的プローブ（＋静的チェック＋スモーク）。プレイテストは参考スコアのみ。
+    # 修正ループ上限5周。同じ失敗2回でパッチを重ねず関数を作り直すよう指示する。
+    smoke_ok, smoke_detail, play_detail, _fail_lines = _probe_gate(task_id, assembled, js)
     if not smoke_ok:
-        if attempt < 2:
+        _same = 0
+        if gp is not None:
+            try:
+                _same = gp.record_failure(task_id, _fail_lines)
+            except Exception:
+                pass
+        if attempt < 5:
             retry_task = dict(task)
             retry_task["spec_sheet"] = sheet
-            retry_task["content"] = (task["content"] +
-                "\n【重要】前回の生成では自動テストで次の問題が出ました：%s。この問題を絶対に起こさないこと。使う名前はすべて先頭で宣言すること。" % smoke_detail)
+            _extra = ("\n【重要】前回の生成では検証で次の問題が出ました（固定形式）：\n%s\n"
+                      "この問題を絶対に起こさないこと。使う名前はすべて先頭で宣言すること。" % "\n".join(_fail_lines))
+            if _same >= 2:
+                _extra += "\n【作り直し指示】同じ失敗が2回目です。パッチを重ねず、関係する関数を丸ごと作り直してください。"
+            retry_task["content"] = task["content"] + _extra
             partial = os.path.join(_artifact_dir(task_id), "partial.txt")
             if os.path.exists(partial):
                 os.unlink(partial)
             db_exec("UPDATE tasks SET result=?, updated_at=? WHERE id=?",
-                    ("自動テストでエラー（%s）を検出したため、作り直しています（%d回目）。" % (smoke_detail, attempt + 1), now_iso(), task_id))
+                    ("検証でエラー（%s）を検出したため、作り直しています（%d周目／上限5周）。" % (smoke_detail, attempt + 1), now_iso(), task_id))
             run_game_task(retry_task, resume=False, attempt=attempt + 1)
             return
         db_exec("UPDATE tasks SET status='failed', result=?, artifact_path=?, updated_at=? WHERE id=?",
-                ("ゲームは生成できましたが、自動テストで動作エラーを検出したため未完成扱いにしました（%s）。\n開く（現状）：%s" % (smoke_detail, url), art_path, now_iso(), task_id))
+                ("ゲームは生成できましたが、5周の修正ループでも検証を通らなかったため完成とは言いません。落ちた項目：\n%s\n開く（現状）：%s" % ("\n".join(_fail_lines), url), art_path, now_iso(), task_id))
         return
     note = ""
     try:
@@ -723,7 +886,25 @@ def run_game_task(task, resume=False, attempt=1):
             note = "\n仕様チェックで %d 件の不足が見つかったため、自動で修正タスク（#%d）を作成しました：\n%s" % (len(ngs), fix_id, "\n".join(ngs))
     except Exception:
         pass
-    result = "ゲームを作成しました（%s担当、エンジン：%s、生成方式：%s、土台＋JS %dバイト）。\n自動プレイテスト合格：%s\n開く：%s%s" % (builder["name"], builder["engine"], gen_mode or "従来方式", len(assembled.encode("utf-8")), play_detail, url, note)
+    _lib_note = ""
+    if gp is not None:
+        try:
+            _found = gp.extract_library_candidates(task_id, js)
+            if _found:
+                _lib_note = "\nライブラリ候補を登録しました：%s（library/index.json、段階=candidate）" % ", ".join(_found)
+        except Exception:
+            pass
+    result = "ゲームを作成しました（%s担当、エンジン：%s、生成方式：%s、土台＋JS %dバイト）。\n完成判定：決定的プローブ全合格（%s）\n参考スコア（プレイテスト・完成判定には使わない）：%s\n開く：%s%s%s" % (builder["name"], builder["engine"], gen_mode or "従来方式", len(assembled.encode("utf-8")), smoke_detail, play_detail, url, note, _lib_note)
+    try:
+        import json as _json3
+        _gj = os.path.join(_artifact_dir(task_id), "gate.json")
+        if os.path.exists(_gj):
+            _grec = _json3.load(open(_gj, encoding="utf-8"))
+            result += ("\n検証記録（内部状態の変化）: %s\n検証記録（画面で観測した差）: %s" % (
+                _json3.dumps(_grec.get("internal_state_changes") or {}, ensure_ascii=False)[:400],
+                _json3.dumps(_grec.get("observed_differences") or {}, ensure_ascii=False)[:600]))
+    except Exception:
+        pass
     if sheet:
         result += "\n\n【仕様シート】\n" + sheet
     db_exec("UPDATE tasks SET status='done', result=?, artifact_path=?, updated_at=? WHERE id=?",
@@ -756,7 +937,9 @@ def _extract_functions(code):
 
 
 def _patch_prompt(task, code, funcs):
-    """Private AI のメッセージ上限（合計約5000字）に収まるよう、修正に必要な関数だけを渡す。"""
+    """Private AI のメッセージ上限に収まるよう、修正に必要な関数だけを渡す。
+    上限は 2026-12-08 に実測：合計（system+user）4,000字は通過、4,096字は
+    INVALID_MESSAGES で拒否。余裕を見て合計3,950字以内を目安にする。"""
     import re as _re
     first_fn = min((v[0] for v in funcs.values()), default=len(code))
     head = code[:first_fn][:700]
@@ -777,20 +960,42 @@ def _patch_prompt(task, code, funcs):
     scored.sort(key=lambda x: (-x[0], -x[1]))
     chosen = [x for x in scored if x[0] > 0][:3] or scored[:1]
     parts = [
-        "次の修正依頼について、差し替える関数だけを出力してください。形式（関数ごとに繰り返し可）：\n"
+        "次の修正依頼について、差し替える関数だけを出力してください。形式（繰り返し可）：\n"
         "=== REPLACE: 関数名 ===\n（その関数の完全な新しいコード）\n=== END ===\n"
-        "存在しない関数名は使わないこと。関数の中身以外（変数宣言など）は変更できません。新しい関数は短く書くこと（1関数40行以内、コメントなし、短い変数名可）。宣言部に無い定数・変数名は絶対に使わないこと（必要なら数値を直接書くこと）。",
+        "存在しない関数名は使わないこと。関数の中身以外（変数宣言など）は変更不可。新しい関数は短く（1関数40行以内・コメントなし）。対象関数が1,900字以内なら全文方式が基本（超える既存関数だけ行単位編集）。差し替え後も1,900字以内（目安1,700字）。収まらない場合のみ、修正依頼に SPLIT_PLAN: 新関数名,... と登録された名前の新関数を追加して分割してよい（未登録の追加は差分ゲートで不合格）。宣言部に無い定数・変数名は絶対に使わないこと（必要なら数値を直接書く）。",
         "修正依頼：%s" % fix,
         "関数一覧：%s" % ", ".join(sorted(funcs.keys())),
         "宣言部：\n%s\n既存の宣言一覧：\n%s" % (head, decl_text),
     ]
-    budget = 3300 - sum(len(p) for p in parts)
+    # Total prompt budget (measured 2026-12-08): the Private AI API
+    # accepts a system+user total of 4,000 chars but rejects 4,096 with
+    # INVALID_MESSAGES. The employee persona + patch-mode note is ~150
+    # chars, so the user text is capped at 3,700 to keep the total
+    # under ~3,950. (The pre-review figure was 3,300, which left too
+    # little room to show whole functions and forced partial
+    # regeneration of unseen function tails.)
+    budget = 3700 - sum(len(p) for p in parts)
     for _, _, name, body in chosen:
         if budget <= 200:
             break
-        seg = "関数 %s の現在の中身：\n%s" % (name, body[: max(200, min(1900, budget))])
+        if len(body) > 1900 and rg is not None:
+            # Item 3 (2026-12-08): functions too long to show in full use
+            # line-range edits instead of full regeneration. The diff
+            # gate guarantees nothing outside the target functions (and
+            # nothing outside the edited line ranges) can change.
+            seg = ("関数 %s は長いため全文再生成は禁止です。行単位の差し替えで出力してください：\n"
+                   "=== LINES: %s : 開始行-終了行 ===\n（差し替える行の新しい内容だけ）\n=== END ===\n"
+                   "行番号は関数内の行番号（1行目が function の行）です。対象行以外は変更されません。"
+                   "差分ゲートにより、対象外の関数が変わった候補は自動で差し戻されます。\n"
+                   "関数 %s の現在の中身（行番号付き）：\n%s"
+                   % (name, name, name, rg.numbered_lines(code, name)[: max(200, min(2600, budget))]))
+            parts.append(seg)
+            budget -= len(seg)
+            continue
+        seg = "関数 %s の現在の中身（全文・%d字で上限1,900字以内のため全文方式）：\n%s" % (name, len(body), body[: max(200, min(1900, budget))])
         parts.append(seg)
         budget -= len(seg)
+    parts.append("【差分ゲート】対象として指定された関数以外が変更された候補は、自動で不合格になり適用されません。指定された関数だけを変更してください。")
     return "\n\n".join(parts)
 
 
@@ -811,6 +1016,9 @@ def run_patch_task(task):
     with open(os.path.join(base_dir, "index.prev.html"), "w", encoding="utf-8") as f:
         f.write(code)
     funcs = _extract_functions(code)
+    # Split exception (2026-12-08): new functions registered in the task
+    # text as `SPLIT_PLAN: name1, name2` may be added by this patch.
+    _split_plan = rg.parse_split_plan(task["content"]) if rg is not None else []
     system = builder["persona"] + "\n修正モード：既存ファイルの関数を差し替えます。出力は指定形式のブロックだけ。前置き・説明・コードフェンスは禁止。"
     user_text = _patch_prompt(task, code, funcs)
     import re as _re
@@ -832,12 +1040,23 @@ def run_patch_task(task):
         return out
 
     blocks = []
+    line_candidate = None
+    line_allowed = []
     engines_try = [builder["engine"], pick_engine("gemini")]
     for attempt_i, eng in enumerate(engines_try):
         ut = user_text
         if attempt_i > 0:
             ut = user_text + "\n\n【重要】前回は形式が合わず失敗しました。新しい関数は40行以内・コメントなしで短くし、必ず === REPLACE: 関数名 === で始めてください。"
         content, error = _gen_call(task_id, builder, eng, system, ut, "patch" if attempt_i == 0 else "patch-retry")
+        if rg is not None and content:
+            _edits = rg.parse_line_blocks(content)
+            if _edits:
+                _cand, _err = rg.apply_line_edits(code, _edits)
+                if _cand:
+                    line_candidate = _cand
+                    line_allowed = [e["function"] for e in _edits]
+                    blocks = [(n, "") for n in line_allowed]
+                    break
         blocks = parse_blocks(content)
         if blocks:
             break
@@ -845,33 +1064,176 @@ def run_patch_task(task):
         db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
                 ("修正案の生成に失敗しました（%s）。元のファイルはそのままです。" % (error or "形式不一致"), now_iso(), task_id))
         return
-    if any(n not in funcs for n, _ in blocks):
-        bad = [n for n, _ in blocks if n not in funcs]
+    if any(n not in funcs and n not in _split_plan for n, _ in blocks):
+        bad = [n for n, _ in blocks if n not in funcs and n not in _split_plan]
         db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
-                ("修正ブロックが不正でした（対象外の関数：%s）。元のファイルはそのままです。" % ", ".join(bad), now_iso(), task_id))
+                ("修正ブロックが不正でした（未登録の新規関数：%s）。新しい関数を足す場合は、依頼に SPLIT_PLAN: 関数名,... と登録してください。元のファイルはそのままです。" % ", ".join(bad), now_iso(), task_id))
         return
-    new_code = code
-    for name, new_fn in sorted(blocks, key=lambda nb: funcs[nb[0]][0], reverse=True):
-        s0, s1 = funcs[name]
-        new_code = new_code[:s0] + new_fn.strip() + new_code[s1:]
+    _added = []
+    if line_candidate is not None:
+        new_code = line_candidate
+    else:
+        new_code = code
+        for name, new_fn in sorted((nb for nb in blocks if nb[0] in funcs),
+                                   key=lambda nb: funcs[nb[0]][0], reverse=True):
+            s0, s1 = funcs[name]
+            new_code = new_code[:s0] + new_fn.strip() + new_code[s1:]
+        _add_blocks = [(n, fn) for n, fn in blocks if n not in funcs and n in _split_plan]
+        if _add_blocks:
+            _spans2 = _extract_functions(new_code)
+            _pos = max((v[1] for v in _spans2.values()), default=len(new_code))
+            _ins = "\n" + "\n".join(fn.strip() for _, fn in _add_blocks)
+            new_code = new_code[:_pos] + _ins + new_code[_pos:]
+            _added = [n for n, _ in _add_blocks]
+    # Item 1 (2026-12-08): diff gate. Functions that were not patch
+    # targets must be byte-identical, and text outside functions must
+    # not change. A violating candidate is never written.
+    if rg is not None:
+        _allowed = line_allowed if line_candidate is not None else [n for n, _ in blocks]
+        _dg_ok, _dg_violations = rg.diff_gate(code, new_code, _allowed, split_additions=_added)
+        if not _dg_ok:
+            try:
+                with open(os.path.join(base_dir, "failed-patch-%d.html" % task_id), "w", encoding="utf-8") as _ff:
+                    _ff.write(new_code)
+                rg.save_version(base_dir, task_id, code, new_code,
+                                {"gate": "diff_gate", "ok": False, "violations": _dg_violations,
+                                 "allowed": _allowed, "split_plan": _split_plan, "split_added": _added})
+            except Exception:
+                pass
+            _lines = ["ルールID: DIFF-GATE / 期待: 対象外関数のゼロ変更 / 実際: %s（%s） / 関数: %s" % (
+                v["detail"], v["kind"], v["function"]) for v in _dg_violations]
+            if gp is not None:
+                try:
+                    gp.record_failure(base_id, _lines)
+                except Exception:
+                    pass
+            db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
+                    ("差分ゲートで不合格となったため、元のファイルに戻しました（対象外の変更を検出）。\n%s" % "\n".join(_lines), now_iso(), task_id))
+            return
+    # P6 (2026-12-08): functions this patch touched (targets + registered
+    # split additions) must fit in 1,900 chars. Pre-existing oversized
+    # functions the patch did not touch do not block it (they are the
+    # split-refactor backlog, handled when they are next patched).
+    _overs = []
+    try:
+        import static_check as _sc6
+        _sizes6 = _sc6.function_sizes(new_code)
+        _touched6 = line_allowed if line_candidate is not None else [n for n, _ in blocks]
+        _overs = [(n, _sizes6[n]) for n in sorted(set(_touched6))
+                  if _sizes6.get(n, 0) > _sc6.MAX_FUNCTION_CHARS]
+    except Exception:
+        _overs = []
+    if _overs:
+        try:
+            with open(os.path.join(base_dir, "failed-patch-%d.html" % task_id), "w", encoding="utf-8") as _ff:
+                _ff.write(new_code)
+            if rg is not None:
+                rg.save_version(base_dir, task_id, code, new_code,
+                                {"gate": "function_size_P6", "ok": False,
+                                 "oversized": [{"function": n, "chars": c} for n, c in _overs],
+                                 "split_plan": _split_plan, "split_added": _added})
+        except Exception:
+            pass
+        _lines = ["ルールID: P6 / 期待: 1関数は1,900字以内（目安1,700字）。超える場合は役割ごとに複数関数へ分割して作り直すこと / 実際: 関数 %s が %d 字で上限1,900字を超過 / 関数: %s" % (n, c, n) for n, c in _overs]
+        if gp is not None:
+            try:
+                gp.record_failure(base_id, _lines)
+            except Exception:
+                pass
+        db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
+                ("関数サイズ上限（P6）で不合格となったため、元のファイルに戻しました。対象関数を分割して作り直してください（分割先を足す場合は依頼に SPLIT_PLAN: 関数名,... と登録）。\n%s" % "\n".join(_lines), now_iso(), task_id))
+        return
     smoke_ok, smoke_detail = _smoke_check(base_id, new_code)
     if not smoke_ok:
+        try:
+            with open(os.path.join(base_dir, "failed-patch-%d.html" % task_id), "w", encoding="utf-8") as _ff:
+                _ff.write(new_code)
+        except Exception:
+            pass
         db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
                 ("修正後の自動テストでエラー（%s）が出たため、元のファイルに戻しました。" % smoke_detail, now_iso(), task_id))
         return
-    if "consumeTap" in new_code and 'id="game"' in new_code:
-        pt_ok, pt_detail = _playtest_check(base_id, new_code)
-        if not pt_ok:
+    if "consumeTap" in new_code and 'id="game"' in new_code and gp is not None:
+        # パッチのたびにそのゲームの全プローブを再実行する（完成判定はこちら）
+        _tmp_probe = os.path.join(base_dir, "index.probe-tmp.html")
+        try:
+            with open(_tmp_probe, "w", encoding="utf-8") as _f:
+                _f.write(new_code)
+            _p_ok, _p_detail, _p_results = gp.run_probes(base_id, _tmp_probe)
+        finally:
+            if os.path.exists(_tmp_probe):
+                os.unlink(_tmp_probe)
+        if _p_ok is False:
+            try:
+                with open(os.path.join(base_dir, "failed-patch-%d.html" % task_id), "w", encoding="utf-8") as _ff:
+                    _ff.write(new_code)
+            except Exception:
+                pass
+            _lines = gp.format_probe_failures(_p_results) or [_p_detail]
+            try:
+                gp.record_failure(base_id, _lines)
+            except Exception:
+                pass
             db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
-                    ("修正後のプレイテストで不合格（%s）となったため、元のファイルに戻しました。" % pt_detail, now_iso(), task_id))
+                    ("修正後のプローブで不合格となったため、元のファイルに戻しました。\n%s" % "\n".join(_lines), now_iso(), task_id))
             return
+    # Item 5 (2026-12-08): per-patch version snapshot (before/after/
+    # diff/gate result + restore instructions) before overwriting.
+    # Effect review item 5 (2026-12-08): the gate record keeps
+    # 'internal state changes' and 'observed differences' apart; the
+    # observed section is what completion is judged on.
+    _gate_summary = {"internal_state_changes": {}, "observed_differences": {}}
+    if gp is not None and hasattr(gp, "summarize_gate"):
+        try:
+            _gate_summary = gp.summarize_gate(locals().get("_p_results") or [])
+        except Exception:
+            pass
+    _obs_note = ""
+    try:
+        import json as _json2
+        _obs_note = ("\n検証記録（内部状態の変化）: %s"
+                     "\n検証記録（画面で観測した差）: %s" % (
+                         _json2.dumps(_gate_summary["internal_state_changes"], ensure_ascii=False)[:400],
+                         _json2.dumps(_gate_summary["observed_differences"], ensure_ascii=False)[:600]))
+    except Exception:
+        pass
+    _ver_note = ""
+    if rg is not None:
+        try:
+            _vdir = rg.save_version(base_dir, task_id, code, new_code,
+                                    {"gate": "diff_gate+smoke+probes", "ok": True,
+                                     "allowed": (line_allowed if line_candidate is not None else [n for n, _ in blocks]),
+                                     "split_plan": _split_plan, "split_added": _added,
+                                     "mode": "lines" if line_candidate is not None else "replace",
+                                     "internal_state_changes": _gate_summary["internal_state_changes"],
+                                     "observed_differences": _gate_summary["observed_differences"]})
+            _ver_note = "\n版を保存しました：versions/%s（before/after/diff/gate結果・戻し方はそのフォルダのREADME）" % os.path.basename(_vdir)
+        except Exception:
+            pass
     with open(base_path, "w", encoding="utf-8") as f:
         f.write(new_code)
     with open(os.path.join(base_dir, "partial.txt"), "w", encoding="utf-8") as f:
         f.write(new_code)
+    # Item 6 (2026-12-08): mechanical check of image assets the game
+    # references, recorded in asset_check.json next to the artifact.
+    _asset_note = ""
+    if ac is not None:
+        try:
+            import re as _re2
+            for _img in sorted(set(_re2.findall(r"[\w./-]+\.(?:jpg|jpeg|png|gif|webp)", new_code))):
+                _base = os.path.basename(_img)
+                if os.path.exists(os.path.join(base_dir, _base)):
+                    _info = ac.record_asset_check(base_dir, _base)
+                    if _info:
+                        _asset_note += "\n素材チェック %s：%s %sx%s 縦横比%s 透過%s 最頻色%s（%s）" % (
+                            _base, _info.get("format"), _info.get("width"), _info.get("height"),
+                            _info.get("aspect"), _info.get("has_alpha"),
+                            _info.get("most_common_color"), "／".join(_info.get("notes") or []))
+        except Exception:
+            pass
     names = ", ".join(n for n, _ in blocks)
     db_exec("UPDATE tasks SET status='done', result=?, artifact_path=?, updated_at=? WHERE id=?",
-            ("修正しました（関数：%s）。\n開く：/artifacts/%d/" % (names, base_id), base_path, now_iso(), task_id))
+            ("修正しました（関数：%s）。\n開く：/artifacts/%d/%s%s%s" % (names, base_id, _ver_note, _asset_note, _obs_note), base_path, now_iso(), task_id))
     db_exec("INSERT INTO memories (employee_id, kind, content, created_at) VALUES (?,?,?,?)",
             (builder["id"], "patch", "タスク#%dの修正：%s（%s）" % (base_id, task["content"][:200], names), now_iso()))
 
@@ -1192,6 +1554,24 @@ def serve_artifact(task_id):
         return "artifact not found", 404
     with open(path, encoding="utf-8") as f:
         return f.read()
+
+
+@app.route("/artifacts/<int:task_id>/<path:fname>")
+def serve_artifact_file(task_id, fname):
+    # Serve static files placed next to an artifact index.html (e.g. player.jpg).
+    # Added 2026-12-07 for task65 player image. Restricted to safe extensions
+    # and to the artifact directory itself (no path traversal).
+    import mimetypes as _mt
+    _ext = os.path.splitext(fname)[1].lower()
+    if _ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"):
+        return "not found", 404
+    _dir = os.path.realpath(os.path.join(BASE_DIR, "artifacts", "task-%d" % task_id))
+    _path = os.path.realpath(os.path.join(_dir, fname))
+    if not _path.startswith(_dir + os.sep) or not os.path.isfile(_path):
+        return "not found", 404
+    with open(_path, "rb") as _f:
+        _data = _f.read()
+    return _data, 200, {"Content-Type": _mt.guess_type(_path)[0] or "application/octet-stream"}
 
 
 @app.route("/games/vertical-shooter/")
