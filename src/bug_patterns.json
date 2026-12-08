@@ -11,8 +11,8 @@
       "pattern_id": "P2",
       "name": "undeclared_name",
       "description": "name used without any declaration (invented names)",
-      "count": 3,
-      "last_seen": "2026-12-06T22:19:01"
+      "count": 4,
+      "last_seen": "2026-12-08T20:58:16"
     },
     {
       "pattern_id": "P3",
@@ -77,6 +77,15 @@
       "function": "spawnPowerup",
       "task_id": 65,
       "at": "2026-12-06T22:19:01"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: enemy",
+      "function": "__gameState",
+      "task_id": 102,
+      "at": "2026-12-08T20:58:16"
     }
   ]
 }
