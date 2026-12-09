@@ -5,6 +5,7 @@ Run: venv/bin/python app.py (via start.sh, port 8804, Tailscale IP bind)
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime
 
@@ -150,7 +151,7 @@ def init_db():
         );
         """
     )
-    for col in ("kind TEXT NOT NULL DEFAULT 'text'", "artifact_path TEXT", "patch_of INTEGER", "auto_fixed INTEGER NOT NULL DEFAULT 0"):
+    for col in ("kind TEXT NOT NULL DEFAULT 'text'", "artifact_path TEXT", "patch_of INTEGER", "auto_fixed INTEGER NOT NULL DEFAULT 0", "resume_from INTEGER"):
         try:
             conn.execute("ALTER TABLE tasks ADD COLUMN " + col)
         except Exception:
@@ -182,6 +183,87 @@ def memory_context(employee_id, limit=3):
     return "\n".join(lines)
 
 
+AI_MSG_LIMIT = 4000   # Worker の1メッセージ上限（実測・Worker側バリデーション）
+AI_MSG_SAFE = 3900    # 余裕を持った送信上限
+
+
+def _msg_summary(messages):
+    """リクエスト形式の要約（件数・各メッセージの文字数・合計）。
+    内容そのものは含めない。INVALID_MESSAGES の切り分け用。"""
+    lens = [len(m.get("content") or "") for m in messages]
+    return "msgs=%d lens=%s total=%d" % (len(messages), lens, sum(lens))
+
+
+def _fit_messages(messages):
+    """各メッセージを Worker の1メッセージ上限に収める。
+    超過分は末尾を切って省略マーカーを付ける。戻り値:
+    (整形後 messages, 元の形式要約, 切り捨てが起きたか)。
+    2026-12-09 タスク104：修正ループ再試行の user が 7,591 字になり、
+    全エンジンで即 INVALID_MESSAGES になった事故への恒久対策。"""
+    summary = _msg_summary(messages)
+    fitted, cut = [], False
+    for m in messages:
+        c = m.get("content") or ""
+        if len(c) > AI_MSG_SAFE:
+            c = c[:AI_MSG_SAFE - 20] + "\n…（長さ制限のため省略）"
+            cut = True
+        fitted.append({"role": m.get("role"), "content": c})
+    return fitted, summary, cut
+
+
+def _request_over_limit(system, user_text):
+    """生のリクエストが1メッセージ上限を超えているか。形式起因の
+    INVALID_MESSAGES はどのエンジンでも即座に同じ拒否になるため、
+    超過時はエンジン切替・再試行を繰り返さない判断に使う。"""
+    return max(len(system or ""), len(user_text or "")) > AI_MSG_LIMIT
+
+
+# --- AI pacing (2026-12-09, task 109 follow-up) ---------------------
+# Provider-side short-window rate limits (RPM/TPM style) latch an
+# engine to "blocked" after a burst: task 109 saw Gemini succeed 15
+# times in ~30 s and then hit QUOTA_EXHAUSTED at only 16 calls/day.
+# The local daily caps were nowhere near binding, so the fix is to
+# stop bursting: enforce a minimum interval between calls to the
+# same engine on every path that goes through pa.execute
+# (generation, patch, syntax repair and single verification calls
+# alike; single calls rarely wait because the interval has usually
+# already elapsed, so sharing the wrapper is harmless).
+AI_PACING_INTERVALS = {"gemini": 8.0, "groq": 2.0,
+                       "openrouter": 2.0, "workers-ai": 1.0}
+AI_PACING_DEFAULT = 1.0
+_pacing_lock = threading.Lock()
+_pacing_last = {}
+
+
+def _pace_engine(engine):
+    """Wait until the minimum interval for this engine has elapsed
+    since the previous call. The next slot is reserved under the
+    lock so concurrent callers queue up spaced, not in a burst."""
+    interval = AI_PACING_INTERVALS.get(engine, AI_PACING_DEFAULT)
+    if interval <= 0:
+        return
+    with _pacing_lock:
+        now = time.monotonic()
+        last = _pacing_last.get(engine)
+        wait = 0.0
+        if last is not None:
+            wait = interval - (now - last)
+        if wait > 0:
+            _pacing_last[engine] = now + wait
+        else:
+            _pacing_last[engine] = now
+            wait = 0.0
+    if wait > 0:
+        print("AI_PACING engine=%s waited=%.1fs" % (engine, wait),
+              flush=True)
+        time.sleep(wait)
+
+
+def _pa_execute_paced(request_id, employee_id, engine, messages):
+    _pace_engine(engine)
+    return pa.execute(request_id, employee_id, engine, messages)
+
+
 def call_employee(task_id, employee, user_text):
     system = employee["persona"]
     ctx = memory_context(employee["id"])
@@ -191,8 +273,12 @@ def call_employee(task_id, employee, user_text):
         {"role": "system", "content": system},
         {"role": "user", "content": user_text},
     ]
+    messages, _fmt, _cut = _fit_messages(messages)
+    if _cut:
+        print("AI_REQUEST_FIT call_employee task=%s fmt(before): %s"
+              % (task_id, _fmt), flush=True)
     request_id = str(uuid.uuid4())
-    status, payload = pa.execute(request_id, employee["id"], employee["engine"], messages)
+    status, payload = _pa_execute_paced(request_id, employee["id"], employee["engine"], messages)
     content, error = None, None
     if payload.get("ok") and payload.get("results"):
         r = payload["results"][0]
@@ -202,6 +288,9 @@ def call_employee(task_id, employee, user_text):
             error = (r.get("error") or {}).get("code", "ENGINE_ERROR")
     else:
         error = payload.get("error", "HTTP_%s" % status)
+    if error == "INVALID_MESSAGES":
+        print("AI_INVALID_MESSAGES call_employee task=%s engine=%s fmt: %s"
+              % (task_id, employee["engine"], _fmt), flush=True)
     db_exec(
         "INSERT INTO executions (task_id, employee_id, engine_id, request_id, status, content, error, created_at) VALUES (?,?,?,?,?,?,?,?)",
         (task_id, employee["id"], employee["engine"], request_id,
@@ -263,8 +352,12 @@ def _save_artifact(task_id, code):
 
 def _gen_call(task_id, builder, engine, system, user_text, label):
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user_text}]
+    messages, _fmt, _cut = _fit_messages(messages)
+    if _cut:
+        print("AI_REQUEST_FIT _gen_call task=%s label=%s fmt(before): %s"
+              % (task_id, label, _fmt), flush=True)
     request_id = str(uuid.uuid4())
-    status, payload = pa.execute(request_id, builder["id"], engine, messages)
+    status, payload = _pa_execute_paced(request_id, builder["id"], engine, messages)
     content, error = None, None
     if payload.get("ok") and payload.get("results"):
         r = payload["results"][0]
@@ -276,12 +369,138 @@ def _gen_call(task_id, builder, engine, system, user_text, label):
             error = (r.get("error") or {}).get("code", "ENGINE_ERROR")
     else:
         error = payload.get("error", "HTTP_%s" % status)
+    if error == "INVALID_MESSAGES":
+        print("AI_INVALID_MESSAGES _gen_call task=%s label=%s engine=%s fmt: %s"
+              % (task_id, label, engine, _fmt), flush=True)
     db_exec(
         "INSERT INTO executions (task_id, employee_id, engine_id, request_id, status, content, error, created_at) VALUES (?,?,?,?,?,?,?,?)",
         (task_id, builder["id"], engine, request_id,
          "success" if content else "error", label if content else None, error, now_iso()),
     )
     return content, error
+
+
+QUOTA_ERRORS = ("ENGINE_QUOTA_EXHAUSTED", "PROVIDER_QUOTA")
+TRANSIENT_ERRORS = ("INVALID_MESSAGES", "EMPTY_RESPONSE", "CONNECTION_ERROR")
+
+
+def _is_transient_error(error):
+    """一時的なAIエラーか（同じエンジンで再試行する価値があるか）。
+    INVALID_MESSAGES は入力形式の一時的な拒否として扱う
+    （2026-12-09 タスク103：Gemini の INVALID_MESSAGES 2回で
+    修正ループ全体が failed になった事象への対処）。
+    ただしリクエスト自体が1メッセージ上限（4,000字）を超えている
+    場合は決定的な形式拒否であり、再試行・切替の対象にしない
+    （タスク104。呼び出し側の abort_format で打ち切る）。"""
+    return bool(error) and (error in TRANSIENT_ERRORS
+                            or error.startswith("PROVIDER_HTTP_5"))
+
+
+def _gen_call_retry_engine(task_id, builder, engine, system, user_text, label,
+                           retries=2, log=None):
+    """1エンジンに対して、一時エラーなら同一エンジンで再試行する。
+    戻り値: (content, error)。試行の記録は log（リスト）に
+    {engine, error, action} で残し、DBの executions にも _gen_call が
+    1試行ごとに残す。枠切れは再試行しない（当日停止の扱いを維持）。"""
+    content, error = None, None
+    tries = 0
+    while True:
+        content, error = _gen_call(task_id, builder, engine, system,
+                                   user_text, label)
+        tries += 1
+        if content:
+            if log is not None:
+                log.append({"engine": engine, "error": None,
+                            "action": "success", "tries": tries})
+            return content, None
+        if error in QUOTA_ERRORS:
+            if log is not None:
+                log.append({"engine": engine, "error": error,
+                            "action": "quota_stop", "tries": tries})
+            return None, error
+        if error == "INVALID_MESSAGES" and _request_over_limit(system, user_text):
+            # 形式起因の拒否（1メッセージ上限超過）は、同一エンジンで
+            # 再試行しても全エンジンでも同じ結果になる（タスク104で
+            # 16回連続発生）。形式要約は _gen_call 側でログ済み。
+            if log is not None:
+                log.append({"engine": engine, "error": error,
+                            "action": "abort_format", "tries": tries})
+            return None, error
+        if _is_transient_error(error) and tries <= retries:
+            if log is not None:
+                log.append({"engine": engine, "error": error,
+                            "action": "retry_same", "tries": tries})
+            continue
+        if log is not None:
+            log.append({"engine": engine, "error": error,
+                        "action": "give_up_engine", "tries": tries})
+        return None, error
+
+
+# ゲーム生成・パッチ・修復の経路で「最後の手段」として末尾に回す
+# エンジン（2026-12-09）。OpenRouter（openrouter/free）は
+# EMPTY_RESPONSE が慢性で成功率が1割強しかなく、通常ローテーションに
+# 入っていると、主力エンジンの失敗のたびに空応答→再試行で呼び出しを
+# 浪費する。他の全エンジンが使えないときだけ候補にする。
+GAME_LAST_RESORT_ENGINES = ("openrouter",)
+
+
+def _gen_call_resilient(task_id, builder, rotation, system, user_text, label,
+                        max_total=8, same_engine_retries=2, log=None,
+                        demote=()):
+    """持ち回り＋同一エンジン再試行つきの生成呼び出し（2026-12-09）。
+    - 一時エラー（INVALID_MESSAGES／5xx／空応答／接続エラー）は
+      同一エンジンで最大 same_engine_retries 回まで再試行し、
+      それでもダメなら次のエンジンへ切り替える。
+    - 枠切れ（QUOTA）は再試行せず即次のエンジンへ。全エンジン
+      枠切れなら枠切れエラーを返す（呼び出し側の waiting 扱い維持）。
+    - 全体の試行回数は max_total で打ち切り、最後のエラーを返す
+      （無限リトライにしない）。
+    rotation は成功したエンジンが先頭になるようインプレースで
+    更新する（後段の修復系が rotation[0] を使うため）。
+    demote に挙げたエンジンは候補の末尾に回し、他の全エンジンが
+    失敗したときだけ使う（GAME_LAST_RESORT_ENGINES 参照）。"""
+    engines = list(rotation) if rotation else [builder["engine"]]
+    if demote:
+        engines = ([e for e in engines if e not in demote]
+                   + [e for e in engines if e in demote])
+    total = 0
+    last_error = None
+    for idx, engine in enumerate(engines):
+        if total >= max_total:
+            break
+        budget = max_total - total
+        tries_cap = min(same_engine_retries,
+                        max(0, budget - 1)) if budget > 1 else 0
+        elog = []
+        content, error = _gen_call_retry_engine(
+            task_id, builder, engine, system, user_text, label,
+            retries=tries_cap, log=elog)
+        total += len(elog)  # 1試行ごとに1エントリ残るので試行数と一致する
+        if log is not None:
+            log.extend(elog)
+        if content:
+            if rotation is not None:
+                if demote:
+                    _rest = [e for e in engines if e != engines[idx]]
+                    rotation[:] = ([engines[idx]]
+                                   + [e for e in _rest if e not in demote]
+                                   + [e for e in _rest if e in demote])
+                else:
+                    rotation[:] = engines[idx:]
+            return content, None
+        last_error = error
+        if error == "INVALID_MESSAGES" and _request_over_limit(system, user_text):
+            # 形式起因の拒否はエンジンを替えても直らない（タスク104）。
+            # 持ち回りを打ち切り、形式の問題として呼び出し側へ返す。
+            if log is not None:
+                log.append({"engine": engine, "error": error,
+                            "action": "abort_format"})
+            return None, error
+        if log is not None and elog and elog[-1]["action"] != "quota_stop":
+            log.append({"engine": engine, "error": error,
+                        "action": "rotate" if idx + 1 < len(engines) else "give_up"})
+    return None, last_error
 
 
 NODE_BIN = os.path.expanduser("~/apps/node/bin/node")
@@ -386,7 +605,7 @@ def _mutant_gate_once(task_id, art_path):
     return None
 
 
-def _write_gate_record(task_id, ok, detail, results):
+def _write_gate_record(task_id, ok, detail, results, runtime_obs=None):
     """Item 5 (2026-12-08 effect review): every gate run leaves a
     gate.json in the artifact dir with 'internal state changes' and
     'observed differences' recorded as separate sections. A result
@@ -400,6 +619,24 @@ def _write_gate_record(task_id, ok, detail, results):
         rec = {"at": now_iso(), "ok": bool(ok), "detail": detail,
                "internal_state_changes": summary["internal_state_changes"],
                "observed_differences": summary["observed_differences"]}
+        # Phase 4 (2026-12-08): runtime observation is recorded in its
+        # own section, separate from deterministic probe results.
+        if runtime_obs is not None:
+            rec["runtime_observation"] = runtime_obs
+        # Phase 1 (2026-12-08): record requirement<->probe coverage and
+        # the internal-only observation warning in the same gate record.
+        try:
+            if hasattr(gp, "probe_coverage"):
+                rec["coverage"] = gp.probe_coverage(task_id)
+        except Exception:
+            pass
+        try:
+            if hasattr(gp, "observed_warning"):
+                _warn = gp.observed_warning(results)
+                if _warn:
+                    rec["warnings"] = [_warn]
+        except Exception:
+            pass
         d = _artifact_dir(task_id)
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "gate.json"), "w", encoding="utf-8") as f:
@@ -453,13 +690,319 @@ def _probe_gate(task_id, assembled, js):
     if not probe_ok:
         lines = gp.format_probe_failures(results) or [probe_detail]
         return False, "プローブ不合格 %s：%s" % (probe_detail, "；".join(lines)), metrics, lines
+    # Phase 1 (2026-12-08): requirement<->probe coverage gate. Every
+    # rule in the frozen spec must have at least one probe, and the
+    # probe set must contain at least one behavioural (non
+    # initial_state) probe. Task 102 passed 1/1 with only an
+    # initial-state probe and one uncovered rule; that hole is closed
+    # here, before the mutant/playtest gates.
+    try:
+        _cov = gp.probe_coverage(task_id) if hasattr(gp, "probe_coverage") else None
+    except Exception:
+        _cov = None
+    if _cov is not None and not _cov.get("ok"):
+        _cov_lines = gp.coverage_failures(_cov)
+        _write_gate_record(task_id, False,
+                           "プローブ対応ゲート不合格（未対応ルール: %s / 初期状態のみ: %s）"
+                           % (", ".join(_cov.get("uncovered") or []) or "なし",
+                              _cov.get("initial_only")), results)
+        return False, ("プローブ対応ゲート不合格：%s" % "；".join(_cov_lines)), metrics, _cov_lines
     _mg = _mutant_gate_once(task_id, art_path)
     if _mg:
         return False, "ミュータント検証で不合格：%s" % _mg, metrics, [_mg]
     _pb = _playtest_blocker(task_id, assembled, _pt_ok, _pt_detail)
     if _pb:
         return False, "プレイテスト要確認（プローブ合格でも完成にしません）：%s" % _pb, metrics, [_pb]
-    return True, "%s / %s" % (smoke_detail, probe_detail), metrics, []
+    # Phase 4 (2026-12-08): runtime observation (harness-based; no real
+    # browser on this host). Recorded in gate.json under
+    # runtime_observation, separate from probe results. Warning only:
+    # the observation input grid is not calibrated for every legacy
+    # control scheme (task 59 is keyboard-led, and the playtest gate
+    # already covers playability), so a fail here does not block
+    # completion yet.
+    _obs = None
+    try:
+        if hasattr(gp, "runtime_observe"):
+            _obs = gp.runtime_observe(task_id, art_path)
+    except Exception as _e:
+        print("runtime observe failed: %r" % _e, flush=True)
+    _detail = "%s / %s" % (smoke_detail, probe_detail)
+    if _obs is not None:
+        if _obs.get("status") != "pass":
+            _detail += "（実行時観測で入力への反応を確認できず：警告のみ）"
+        _write_gate_record(task_id, True, _detail, results, runtime_obs=_obs)
+    return True, _detail, metrics, []
+
+
+def _gate_score(ok, detail, fail_lines):
+    """修正ループの到達度スコア（大きいほど良い）。(段階, プローブ合格数, -失敗件数)。
+    段階: 6=ゲート全合格 / 5=プローブ合格後の後段ゲート（ミュータント・
+    プレイテスト要確認） / 4=プローブ対応ゲート / 3=プローブ実施（不合格）
+    / 2=スモーク不合格 / 1=静的チェック不合格 / 0=その他。
+    タスク106：初回生成が 15/17（段階3）で最良だったのに、後の周の
+    静的・スモーク不合格で成果物が上書きされ続け、最後に壊れた版が
+    残った。最良版の保持と比較に使う。"""
+    import re as _re
+    if ok:
+        return (6, 0, 0)
+    d = detail or ""
+    m = _re.search(r"PROBE_(?:OK|FAIL)\s+(\d+)/(\d+)", d)
+    passed = int(m.group(1)) if m else 0
+    nfail = len(fail_lines or [])
+    if d.startswith("静的チェック不合格"):
+        return (1, 0, -nfail)
+    if d.startswith("SMOKE") or d.startswith("ERROR: smoke"):
+        return (2, 0, -nfail)
+    if "プローブ対応ゲート" in d:
+        return (4, passed if m else 999, -nfail)
+    if "ミュータント" in d or "プローブ合格でも" in d:
+        return (5, passed if m else 999, -nfail)
+    if "プローブ不合格" in d or m:
+        return (3, passed, -nfail)
+    return (0, passed, -nfail)
+
+
+def _record_best(task_id, attempt, score, detail, js):
+    """到達度がこれまでで最良なら、その版を best_js.txt / best.json に
+    保持する。戻り値: 更新したら True。"""
+    try:
+        import json as _json
+        d = _artifact_dir(task_id)
+        os.makedirs(d, exist_ok=True)
+        meta_path = os.path.join(d, "best.json")
+        prev_score = None
+        if os.path.exists(meta_path):
+            with open(meta_path, encoding="utf-8") as f:
+                prev_score = tuple(_json.load(f).get("score") or ())
+        if prev_score is not None and prev_score >= tuple(score):
+            return False
+        with open(os.path.join(d, "best_js.txt"), "w", encoding="utf-8") as f:
+            f.write(js)
+        with open(meta_path, "w", encoding="utf-8") as f:
+            _json.dump({"attempt": attempt, "score": list(score),
+                        "detail": (detail or "")[:300], "at": now_iso()}, f,
+                       ensure_ascii=False, indent=2)
+        return True
+    except Exception as e:
+        print("record best failed: %r" % e, flush=True)
+        return False
+
+
+def _load_best(task_id):
+    """保持した最良版 {attempt, score(tuple), detail, js}。無ければ None。"""
+    try:
+        import json as _json
+        d = _artifact_dir(task_id)
+        meta_path = os.path.join(d, "best.json")
+        js_path = os.path.join(d, "best_js.txt")
+        if not (os.path.exists(meta_path) and os.path.exists(js_path)):
+            return None
+        with open(meta_path, encoding="utf-8") as f:
+            meta = dict(_json.load(f))
+        with open(js_path, encoding="utf-8") as f:
+            js = f.read()
+        if not js:
+            return None
+        meta["score"] = tuple(meta.get("score") or ())
+        meta["js"] = js
+        return meta
+    except Exception:
+        return None
+
+
+def _record_last_gate(task_id, attempt, score, detail):
+    """直近にゲート判定した版の到達度を last_gate.json に残す。
+    次の周が生成段階で失敗して終わる場合、ディスク上の成果物は
+    この版のままなので、最良版との比較（どちらを成果物として
+    残すか）の基準に使う（2026-12-09, task 107）。"""
+    try:
+        import json as _json
+        d = _artifact_dir(task_id)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "last_gate.json"), "w", encoding="utf-8") as f:
+            _json.dump({"attempt": attempt, "score": list(score),
+                        "detail": (detail or "")[:300], "at": now_iso()}, f,
+                       ensure_ascii=False, indent=2)
+    except Exception as e:
+        print("record last gate failed: %r" % e, flush=True)
+
+
+def _load_last_gate_score(task_id):
+    """last_gate.json の到達度スコア（tuple）。無ければ None。"""
+    try:
+        import json as _json
+        p = os.path.join(_artifact_dir(task_id), "last_gate.json")
+        if not os.path.exists(p):
+            return None
+        with open(p, encoding="utf-8") as f:
+            s = tuple(_json.load(f).get("score") or ())
+        return s or None
+    except Exception:
+        return None
+
+
+def _restore_best_artifact(task_id, current_score):
+    """失敗終了時に、保持した最良版が現在の成果物より到達度が高ければ
+    index.html へ書き戻す。戻り値: (結果文への追記, art_path or None)。
+    current_score=None は「現在の成果物はゲート未判定（未完成の途中版
+    など）」を表し、その場合は最良版が存在すれば書き戻す。
+    partial.txt は触らない（枠切れ waiting からの再開や「続きを作る」
+    の土台を壊さないため）。最良版が無ければ何もしない。
+    タスク107：ループ使い切り以外の失敗経路（生成エラー等）でも
+    最良版を成果物として残すための共通処理。"""
+    best = _load_best(task_id)
+    if not best:
+        return "", None
+    if current_score is not None and tuple(best["score"]) <= tuple(current_score):
+        return "", None
+    try:
+        shell = _load_shell()
+        d = _artifact_dir(task_id)
+        art_path = os.path.join(d, "index.html")
+        with open(art_path, "w", encoding="utf-8") as f:
+            f.write(shell.replace("/*__GAME_CODE__*/", best["js"]))
+        note = ("\n（修正ループ中の最良版＝第%d周の生成物（到達度：%s）を成果物として残しました。"
+                "最後の生成物はこれより到達度が低かったため破棄しました）"
+                % (best["attempt"], best["detail"]))
+        return note, art_path
+    except Exception as e:
+        print("restore best failed: %r" % e, flush=True)
+        return "", None
+
+
+def _probe_counts(task_id, html_path):
+    """プローブの (ok, 合格数, 総数)。プローブが無い／実行できない場合は
+    None。パッチ適用前後の到達度比較に使う（悪化するパッチの破棄判定）。"""
+    if gp is None:
+        return None
+    try:
+        ok, detail, results = gp.run_probes(task_id, html_path)
+    except Exception:
+        return None
+    if ok is None:
+        return None
+    if not results:
+        # スクリプトが読み込めない等で個別結果が無い場合は、判定行の
+        # 合格数（PROBE_FAIL 0/13 など）から数える。全滅した候補を
+        # 「計測不能」と取り違えて通さないため。
+        import re as _re
+        m = _re.search(r"PROBE_(?:OK|FAIL)\s+(\d+)/(\d+)", detail or "")
+        if not m:
+            return None
+        return (bool(ok), int(m.group(1)), int(m.group(2)))
+    passed = sum(1 for r in results if r.get("ok"))
+    return (bool(ok), passed, len(results))
+
+
+def _ledger_declared_fields(task_id):
+    """台帳（requirements.json）が宣言した状態フィールド一覧。無い場合は []。"""
+    if task_id is None:
+        return []
+    try:
+        import json as _json
+        req_path = os.path.join(_artifact_dir(task_id), "requirements.json")
+        if not os.path.exists(req_path):
+            return []
+        with open(req_path, encoding="utf-8") as f:
+            req = _json.load(f)
+        fields = []
+        for v in (req.get("hp_fields") or {}).values():
+            if isinstance(v, str) and v not in fields:
+                fields.append(v)
+        for v in (req.get("state_fields") or []):
+            if isinstance(v, str) and v not in fields:
+                fields.append(v)
+        return fields
+    except Exception:
+        return []
+
+
+def _gamestate_form_note(fields):
+    """P8 の必須形（代入形）を差し戻し・パッチ指示に明記するための文。"""
+    return ("【__gameState の書き方（必須）】台帳が宣言した状態フィールド（%s）は、"
+            "window.__gameState = function(){ return { ..., %s }; } の代入形で定義し、"
+            "宣言フィールドを全て含めて返すこと。裸の function __gameState() 宣言は不可"
+            "（静的チェックP8で不合格になる）。" % (
+                ", ".join(fields),
+                ", ".join("%s: %s" % (f, f) for f in fields)))
+
+
+def _js_skeleton(code):
+    """文字列・コメントの中身を空白に置き換えた骨格（長さと改行は保持）。
+    波かっこの数え間違い（文字列内の { } など）を防ぐための前処理。"""
+    out = []
+    i, n = 0, len(code)
+    state = None  # None / quote char / 'line' / 'block'
+    while i < n:
+        c = code[i]
+        nxt = code[i + 1] if i + 1 < n else ""
+        if state is None:
+            if c == "/" and nxt == "/":
+                state = "line"; out.append("  "); i += 2; continue
+            if c == "/" and nxt == "*":
+                state = "block"; out.append("  "); i += 2; continue
+            if c in ("'", '"', "`"):
+                state = c; out.append(" "); i += 1; continue
+            out.append(c); i += 1; continue
+        if state == "line":
+            if c == "\n":
+                state = None; out.append("\n")
+            else:
+                out.append(" ")
+            i += 1; continue
+        if state == "block":
+            if c == "*" and nxt == "/":
+                state = None; out.append("  "); i += 2; continue
+            out.append("\n" if c == "\n" else " "); i += 1; continue
+        # string state
+        if c == "\\":
+            out.append(" ")
+            if i + 1 < n:
+                out.append("\n" if nxt == "\n" else " ")
+            i += 2; continue
+        if c == state:
+            state = None; out.append(" "); i += 1; continue
+        out.append("\n" if c == "\n" else " "); i += 1; continue
+    return "".join(out)
+
+
+def _rebalance_functions(js):
+    """関数境界で不足する } を補う決定的救済（タスク106の切り分け結果）。
+    タスク106の最終コードは末尾が切れていたのではなく、update() の
+    閉じ } が1つ欠けていた（partial.txt と index.html の中身は同一で、
+    組み立て側は切っていなかった）。_repair_syntax はエラー行（この
+    場合はファイル末尾）周辺しか直せず、_try_balance はゲーム経路に
+    繋がっていなかったため、救済不能のまま壊れた版が残った。
+    ここでは骨格で深さを数え、次のトップレベル関数が始まる直前（と
+    末尾）で不足分の } を補う。補った結果が構文チェックを通らなければ
+    採用しない（None を返す）。"""
+    import re as _re
+    skel_lines = _js_skeleton(js).split("\n")
+    lines = js.split("\n")
+    if len(skel_lines) != len(lines):
+        return None
+    fn_start = _re.compile(
+        r"^(?:function\s+[A-Za-z_$][\w$]*\s*\(|window\.__gameState\s*=|__gameState\s*=)")
+    out = []
+    depth = 0
+    changed = False
+    for idx, sline in enumerate(skel_lines):
+        if depth > 0 and fn_start.match(sline):
+            out.extend(["}"] * depth)
+            changed = True
+            depth = 0
+        out.append(lines[idx])
+        depth += sline.count("{") - sline.count("}")
+        if depth < 0:
+            return None
+    if depth > 0:
+        out.extend(["}"] * depth)
+        changed = True
+    if not changed:
+        return None
+    cand = "\n".join(out)
+    st, _, _ = _syntax_check(cand)
+    return cand if st == "ok" else None
 
 
 def _try_balance(code):
@@ -528,6 +1071,11 @@ GAME_CONTRACT = (
 
 
 def _checklist_verify(task, code):
+    """Shion's spec checklist. Phase 1 (2026-12-08): returns
+    (status, ng_lines) so an error / not-run check is never read as a
+    pass (task 102 completed while this check had errored).
+    status: 'pass' (a review was actually returned), 'error' (the
+    employee call failed), 'not_run' (no review and no error code)."""
     shion = EMP_BY_ID["shion"]
     review, err = call_employee(
         task["id"], shion,
@@ -536,8 +1084,8 @@ def _checklist_verify(task, code):
         % (task["content"], code[:2600]),
     )
     if not review:
-        return None
-    return [ln.strip() for ln in review.split("\n") if ln.strip().startswith("NG")]
+        return ("error" if err else "not_run"), None
+    return "pass", [ln.strip() for ln in review.split("\n") if ln.strip().startswith("NG")]
 
 
 SYNTAX_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "syntaxcheck.js")
@@ -578,7 +1126,7 @@ def _repair_syntax(task, builder, engine, js, line, msg):
         "この範囲（%d〜%d行目）だけを、正しいコードに直して出力してください。行数は大きく変えないこと。範囲外のコードは出力しないこと。\n\n%s"
         % (msg, lo + 1, hi, region)
     )
-    content, error = _gen_call(task["id"], builder, engine, system, user_text, "syntax-repair")
+    content, error = _gen_call_retry_engine(task["id"], builder, engine, system, user_text, "syntax-repair")
     if not content:
         return None
     fixed = _strip_code(content).replace("//CONTINUE", "").replace("//END", "").strip()
@@ -590,27 +1138,137 @@ def _repair_syntax(task, builder, engine, js, line, msg):
 
 
 
-def _gen_one(task_id, builder, rotation, system, user_text, label):
-    """エンジンを持ち回しながら1回生成する（枠切れ・5xx・空応答で次のエンジンへ）。"""
-    content, error = None, None
-    attempts = 0
-    while attempts < 3:
-        engine = rotation[0] if rotation else builder["engine"]
-        content, error = _gen_call(task_id, builder, engine, system, user_text, label)
-        attempts += 1
-        if content:
-            break
-        if error in ("ENGINE_QUOTA_EXHAUSTED", "PROVIDER_QUOTA") and engine in rotation and len(rotation) > 1:
-            rotation.remove(engine)
-            continue
-        if error and error.startswith("PROVIDER_HTTP_5") and engine in rotation and len(rotation) > 1:
-            rotation.remove(engine)
-            continue
-        if error == "EMPTY_RESPONSE" and engine in rotation and len(rotation) > 1:
-            rotation.remove(engine)
-            continue
-        break
-    return content, error
+def _gen_one(task_id, builder, rotation, system, user_text, label,
+             demote=()):
+    """エンジンを持ち回しながら1回生成する。一時エラーは同一エンジンで
+    再試行してから次のエンジンへ（_gen_call_resilient、2026-12-09）。"""
+    return _gen_call_resilient(task_id, builder, rotation, system,
+                               user_text, label, demote=demote)
+
+
+def _accept_func_body(name, cand, require_extract=False):
+    """生成テキストから対象関数の本体を取り出し、構文チェックと形式
+    （function 名前( で始まること。__gameState のみ代入形も可）を
+    満たせば本体を返し、満たさなければ None を返す。関数単位生成の
+    個別生成・まとめ生成で共用する。require_extract=True のときは
+    抽出できた場合だけ受理する（まとめ生成で他関数の混入を防ぐ）。"""
+    import re as _re
+    cand = _strip_code(cand)
+    ext = _extract_functions(cand)
+    if name in ext:
+        a, b = ext[name]
+        cand = cand[a:b]
+    elif require_extract:
+        return None
+    elif ("function %s(" % name) not in cand:
+        am = _re.search(r"(?:const|let|var)\s+" + _re.escape(name) + r"\s*=\s*(\([^)]*\))\s*=>\s*\{", cand)
+        if am:
+            depth = 0
+            j = am.end() - 1
+            while j < len(cand):
+                if cand[j] == "{":
+                    depth += 1
+                elif cand[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            cand = "function %s%s{%s}" % (name, am.group(1), cand[am.end():j])
+    st, _ln, _msg = _syntax_check(cand)
+    _form_ok = ("function %s(" % name) in cand
+    if name == "__gameState" and not _form_ok:
+        # __gameState のみ代入形も受理する（P8の必須形）。他の
+        # 関数では代入形は従来通り受理しない。
+        _form_ok = bool(_re.search(r"(?:window\s*\.\s*)?__gameState\s*=\s*function\s*\(", cand))
+    if st == "ok" and _form_ok:
+        return cand
+    return None
+
+
+_FUNC_BATCH_MAX = 3
+
+
+def _is_small_func(name, role):
+    """まとめ生成に回せる小さい関数か（名前・役割からの決定的判定）。
+    大きくなりやすい中核関数（init/update/draw系、描画・当たり判定・
+    初期化を担うもの）は対象にせず、従来通り個別生成する。"""
+    _ln = (name or "").lower()
+    if _ln in ("init", "update", "draw", "checkcollisions"):
+        return False
+    if _ln.startswith("draw") or _ln.startswith("update"):
+        return False
+    _role = role or ""
+    if any(w in _role for w in ("描画", "当たり判定", "初期化")):
+        return False
+    return True
+
+
+def _gen_single_function(task, builder, rotation, system, name, args, role,
+                         decls, sig_list):
+    """関数1個を個別生成する（最大2試行）。成功したら本体、失敗したら
+    None。プロンプトと受理条件は従来の関数単位生成と同一。"""
+    task_id = task["id"]
+    ut = (
+        "次の関数のコードだけを出力してください（この関数以外は書かない。前置き・説明・コードフェンス禁止）。\n"
+        "関数：%s(%s) — %s\n40行以内・1,700字以内（上限1,900字。超えると静的チェックP6で不合格になり、分割して作り直しになる）、コメントなし。宣言部にある名前だけを使い、新しい名前を発明しないこと。\n\n"
+        "宣言部：\n%s\n\n関数一覧：\n%s\n\n依頼：%s" % (name, args, role, decls, sig_list, task["title"])
+    )
+    if name == "__gameState":
+        ut += ("\n【__gameState の書き方（必須）】この関数だけは宣言形ではなく、"
+               "window.__gameState = function(){ return { ... }; }; の代入形で書くこと"
+               "（静的チェックP8が代入形を必須としている）。function __gameState( とは書かないこと。")
+    for _try in range(2):
+        if _try == 0:
+            ut_try = ut
+        elif name == "__gameState":
+            ut_try = ut + "\n（注意：宣言部や他の関数は絶対に書かず、window.__gameState = function( から書き始めること）"
+        else:
+            ut_try = ut + "\n（注意：宣言部や他の関数は絶対に書かず、function %s( から書き始めること）" % name
+        text, ferr = _gen_one(task_id, builder, rotation, system, ut_try,
+                              "game-func-" + name,
+                              demote=GAME_LAST_RESORT_ENGINES)
+        if not text:
+            print("per-function: %s gen failed: %r" % (name, ferr), flush=True)
+            return None
+        body = _accept_func_body(name, text)
+        if body is not None:
+            return body
+        print("per-function: %s syntax/extraction failed (try %d): %r" % (name, _try, text[:200]), flush=True)
+    return None
+
+
+def _gen_func_batch(task, builder, rotation, system, batch, decls, sig_list):
+    """小さい関数を最大 _FUNC_BATCH_MAX 個までまとめて1回で生成する
+    （呼び出し回数削減、2026-12-09）。戻り値は {関数名: 本体} で、
+    抽出・構文・形式を通過したものだけを含む。通過しなかった関数は
+    呼び出し側が個別生成にフォールバックする。"""
+    task_id = task["id"]
+    _lines = "\n".join("%s(%s) — %s" % f for f in batch)
+    ut = (
+        "次の%d個の関数のコードだけを出力してください（これら以外の関数は書かない。前置き・説明・コードフェンス禁止）。\n"
+        "各関数は「function 関数名(」で始め、関数ごとに分けて書くこと。\n"
+        "各関数とも40行以内・1,700字以内（上限1,900字。超えると静的チェックP6で不合格になる）、コメントなし。宣言部にある名前だけを使い、新しい名前を発明しないこと。\n\n"
+        "対象関数：\n%s\n\n宣言部：\n%s\n\n関数一覧：\n%s\n\n依頼：%s"
+        % (len(batch), _lines, decls, sig_list, task["title"])
+    )
+    if any(f[0] == "__gameState" for f in batch):
+        ut += ("\n【__gameState の書き方（必須）】この関数だけは宣言形ではなく、"
+               "window.__gameState = function(){ return { ... }; }; の代入形で書くこと"
+               "（静的チェックP8が代入形を必須としている）。function __gameState( とは書かないこと。")
+    _label = "game-func-batch-" + "+".join(f[0] for f in batch)
+    text, ferr = _gen_one(task_id, builder, rotation, system, ut, _label,
+                          demote=GAME_LAST_RESORT_ENGINES)
+    if not text:
+        print("per-function: batch %s gen failed: %r" % (_label, ferr), flush=True)
+        return {}
+    out = {}
+    for name, _args, _role in batch:
+        body = _accept_func_body(name, text, require_extract=True)
+        if body is not None:
+            out[name] = body
+        else:
+            print("per-function: batch member %s not usable; fallback to single" % name, flush=True)
+    return out
 
 
 def _gen_game_by_functions(task, builder, rotation, system):
@@ -626,7 +1284,7 @@ def _gen_game_by_functions(task, builder, rotation, system):
         "【関数サイズの設計ルール（必須）】1関数は1,700字以内に収まるよう、最初から役割を小さく分けて設計すること。描画（draw）や当たり判定（checkCollisions）のような大きな仕事は、最初から複数の関数に分割して FUNCS に登録すること。1,900字を超える関数は作らない（静的チェックP6で不合格になり、分割して作り直しになる）。\n\n"
         "依頼：%s\n%s" % (task["title"], task["content"])
     )
-    mtext, merr = _gen_one(task_id, builder, rotation, system, manifest_text, "game-manifest")
+    mtext, merr = _gen_one(task_id, builder, rotation, system, manifest_text, "game-manifest", demote=GAME_LAST_RESORT_ENGINES)
     if not mtext:
         print("per-function: manifest failed: %r" % merr, flush=True)
         return "", ""
@@ -652,48 +1310,69 @@ def _gen_game_by_functions(task, builder, rotation, system):
     funcs = funcs[:12]
     sig_list = "\n".join("%s(%s): %s" % f for f in funcs)
     bodies = {}
-    for name, args, role in funcs:
-        ut = (
-            "次の関数のコードだけを出力してください（この関数以外は書かない。前置き・説明・コードフェンス禁止）。\n"
-            "関数：%s(%s) — %s\n40行以内・1,700字以内（上限1,900字。超えると静的チェックP6で不合格になり、分割して作り直しになる）、コメントなし。宣言部にある名前だけを使い、新しい名前を発明しないこと。\n\n"
-            "宣言部：\n%s\n\n関数一覧：\n%s\n\n依頼：%s" % (name, args, role, decls, sig_list, task["title"])
-        )
-        body = None
-        for _try in range(2):
-            ut_try = ut if _try == 0 else ut + "\n（注意：宣言部や他の関数は絶対に書かず、function %s( から書き始めること）" % name
-            text, ferr = _gen_one(task_id, builder, rotation, system, ut_try, "game-func-" + name)
-            if not text:
-                print("per-function: %s gen failed: %r" % (name, ferr), flush=True)
-                break
-            cand = _strip_code(text)
-            ext = _extract_functions(cand)
-            if name in ext:
-                a, b = ext[name]
-                cand = cand[a:b]
-            elif ("function %s(" % name) not in cand:
-                am = _re.search(r"(?:const|let|var)\s+" + _re.escape(name) + r"\s*=\s*(\([^)]*\))\s*=>\s*\{", cand)
-                if am:
-                    depth = 0
-                    j = am.end() - 1
-                    while j < len(cand):
-                        if cand[j] == "{":
-                            depth += 1
-                        elif cand[j] == "}":
-                            depth -= 1
-                            if depth == 0:
-                                break
-                        j += 1
-                    cand = "function %s%s{%s}" % (name, am.group(1), cand[am.end():j])
-            st, _ln, _msg = _syntax_check(cand)
-            if st == "ok" and ("function %s(" % name) in cand:
-                body = cand
-                break
-            print("per-function: %s syntax/extraction failed (try %d): %r" % (name, _try, cand[:200]), flush=True)
+    # 大きくなりやすい中核関数は従来通り個別生成し、小さい関数だけ
+    # まとめ生成する（呼び出し回数削減、2026-12-09）。まとめ生成で
+    # 取り込めなかった関数は個別生成にフォールバックするので、
+    # まとめ化で品質は落とさない。
+    _small = [f for f in funcs if _is_small_func(f[0], f[2])]
+    _big = [f for f in funcs if not _is_small_func(f[0], f[2])]
+    for name, args, role in _big:
+        body = _gen_single_function(task, builder, rotation, system,
+                                    name, args, role, decls, sig_list)
         if body is None:
             return "", ""
         bodies[name] = body
+    for _i in range(0, len(_small), _FUNC_BATCH_MAX):
+        _batch = _small[_i:_i + _FUNC_BATCH_MAX]
+        _got = {}
+        if len(_batch) >= 2:
+            _got = _gen_func_batch(task, builder, rotation, system,
+                                   _batch, decls, sig_list)
+        for name, args, role in _batch:
+            if name in _got:
+                bodies[name] = _got[name]
+                continue
+            body = _gen_single_function(task, builder, rotation, system,
+                                        name, args, role, decls, sig_list)
+            if body is None:
+                return "", ""
+            bodies[name] = body
     js = decls + "\n" + "\n".join(bodies[f[0]] for f in funcs)
     return js, "関数単位"
+
+
+def _ledger_ai_extract(task_id, raw_text):
+    """Verification-side (shion) one-shot requirement extraction for
+    the Phase 2 ledger. Returns a list of requirement dicts or None.
+    game_probe calls this at most once per task, and only when the
+    deterministic extraction lacks inputs or a win/lose requirement.
+    The generation role (kai) is never used for extraction."""
+    import json as _json
+    try:
+        shion = EMP_BY_ID["shion"]
+        prompt = (
+            "次のゲーム依頼文から、検証すべき要求をJSON配列だけで答えてください"
+            "（説明文・コードフェンス禁止）。各要素は "
+            "{\"category\": \"input_response|state_transition|visible_feedback|"
+            "opponent_autonomy|collision|win_lose|hold_release|directional|"
+            "ui_sync|initial\", \"description\": \"要求\", "
+            "\"precondition\": \"前提\", \"action\": \"操作\", "
+            "\"expected_state\": \"期待する状態変化\", "
+            "\"observable\": \"画面で観測できる結果\", "
+            "\"input\": \"キー名など\"} の形式にしてください。\n\n依頼文:\n%s"
+            % raw_text[:3000])
+        content, err = call_employee(task_id, shion, prompt)
+        if not content:
+            return None
+        t = content.strip()
+        i, j = t.find("["), t.rfind("]")
+        if i < 0 or j <= i:
+            return None
+        data = _json.loads(t[i:j + 1])
+        return data if isinstance(data, list) else None
+    except Exception as e:
+        print("ledger ai extract failed: %r" % e, flush=True)
+        return None
 
 
 def run_game_task(task, resume=False, attempt=1):
@@ -744,11 +1423,42 @@ def run_game_task(task, resume=False, attempt=1):
     # 決定的プローブを作って保存する。プローブの中身は生成プロンプトに含めない。
     if gp is not None and attempt == 1 and not resume:
         try:
-            _spec, _probes = gp.create_spec_and_probes(task_id, task, sheet)
+            _spec, _probes = gp.create_spec_and_probes(
+                task_id, task, sheet,
+                ai_extract=lambda _raw: _ledger_ai_extract(task_id, _raw))
             system += "\n【固定仕様】ルールID付き仕様を spec.json に固定済み（%s）。仕様の数字とルールを必ず守ること。" % (
                 ", ".join("%s:%s" % (r["id"], r["description"]) for r in _spec["rules"]))
         except Exception as _e:
             print("spec/probe creation failed: %r" % _e, flush=True)
+    # 台帳宣言フィールドの公開形を生成前に明示（2026-12-09, task 105）:
+    # requirements.json が hp_fields / state_fields を宣言している場合、
+    # その全フィールドを代入形 window.__gameState = function(){...} で
+    # 返すよう契約へ追記する。タスク105では裸の function __gameState()
+    # 宣言で返され、P8 が5周発火して修正ループを使い切った。宣言
+    # フィールドが無いタスク（既存ジャンル等）では何も追記しない。
+    try:
+        import json as _json_l
+        _req_path = os.path.join(_artifact_dir(task_id), "requirements.json")
+        if os.path.exists(_req_path):
+            with open(_req_path, encoding="utf-8") as _rf:
+                _req = _json_l.load(_rf)
+            _ledger_fields = []
+            for _v in (_req.get("hp_fields") or {}).values():
+                if isinstance(_v, str) and _v not in _ledger_fields:
+                    _ledger_fields.append(_v)
+            for _v in (_req.get("state_fields") or []):
+                if isinstance(_v, str) and _v not in _ledger_fields:
+                    _ledger_fields.append(_v)
+            if _ledger_fields:
+                system += (
+                    "\n【状態フィールド公開（必須・台帳宣言）】台帳が宣言した状態フィールド：%s。"
+                    "これらは window.__gameState = function(){ return { ..., %s }; } の代入形で定義し、"
+                    "宣言フィールドを全て含めて返すこと。裸の function __gameState() 宣言は不可"
+                    "（静的チェックP8で不合格になる）。" % (
+                        ", ".join(_ledger_fields),
+                        ", ".join("%s: %s" % (f, f) for f in _ledger_fields)))
+    except Exception as _e:
+        print("ledger fields contract append failed: %r" % _e, flush=True)
     if sheet:
         system += "\n【仕様シート（数字は必ず守ること）】\n" + sheet
     js = ""
@@ -784,25 +1494,11 @@ def run_game_task(task, resume=False, attempt=1):
                 "完成したら最後に //END、終わらなければ //CONTINUE を付けてください。\n\n依頼：%s\n\n先頭（宣言部）：\n%s\n\n前回の末尾：\n%s"
                 % (task["title"], js[:1000], js[-1200:])
             )
-        content = None
-        attempts = 0
-        while attempts < 3:
-            engine = rotation[0] if rotation else builder["engine"]
-            content, error = _gen_call(task_id, builder, engine, system, user_text, "game-part")
-            attempts += 1
-            if content:
-                gen_calls += 1
-                break
-            if error in ("ENGINE_QUOTA_EXHAUSTED", "PROVIDER_QUOTA") and engine in rotation and len(rotation) > 1:
-                rotation.remove(engine)
-                continue
-            if error and error.startswith("PROVIDER_HTTP_5") and engine in rotation and len(rotation) > 1:
-                rotation.remove(engine)
-                continue
-            if error == "EMPTY_RESPONSE" and engine in rotation and len(rotation) > 1:
-                rotation.remove(engine)
-                continue
-            break
+        content, error = _gen_call_resilient(task_id, builder, rotation,
+                                             system, user_text, "game-part",
+                                             demote=GAME_LAST_RESORT_ENGINES)
+        if content:
+            gen_calls += 1
         if not content:
             break
         if "//END" in content:
@@ -814,8 +1510,18 @@ def run_game_task(task, resume=False, attempt=1):
         except Exception:
             pass
     if not js:
-        db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
-                ("ゲームの生成に失敗しました（%s）。" % error, now_iso(), task_id))
+        # 生成段階で失敗した周（タスク107：第5周で ENGINE_DAILY_NEURON_LIMIT）。
+        # この周では成果物を保存していないため、ディスク上の成果物は
+        # 直近にゲート判定した版のまま。その到達度より高い最良版が
+        # あれば書き戻してから失敗にする。
+        _best_note, _best_path = _restore_best_artifact(
+            task_id, _load_last_gate_score(task_id))
+        if _best_path:
+            db_exec("UPDATE tasks SET status='failed', result=?, artifact_path=?, updated_at=? WHERE id=?",
+                    ("ゲームの生成に失敗しました（%s）。%s" % (error, _best_note), _best_path, now_iso(), task_id))
+        else:
+            db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
+                    ("ゲームの生成に失敗しました（%s）。" % error, now_iso(), task_id))
         return
     try:
         shell = _load_shell()
@@ -830,6 +1536,15 @@ def run_game_task(task, resume=False, attempt=1):
         if repaired:
             js = repaired
             assembled = shell.replace("/*__GAME_CODE__*/", js)
+        else:
+            # AI修復で直らなかった場合の決定的救済：関数境界で不足する
+            # } を補う（タスク106：update() の閉じ } 欠けはエラー行が
+            # ファイル末尾になるため行範囲修復では直せなかった）。
+            rebalanced = _rebalance_functions(js)
+            if rebalanced:
+                print("rebalance rescue applied for task %s" % task_id, flush=True)
+                js = rebalanced
+                assembled = shell.replace("/*__GAME_CODE__*/", js)
     art_path = _save_game(task_id, js, assembled)
     url = "/artifacts/%d/" % task_id
     if not complete:
@@ -837,12 +1552,24 @@ def run_game_task(task, resume=False, attempt=1):
             db_exec("UPDATE tasks SET status='waiting', result=?, artifact_path=?, updated_at=? WHERE id=?",
                     ("無料枠に当たったため途中までで止めました。枠が回復したら自動で続きを作ります。\n開く（途中まで）：%s" % url, art_path, now_iso(), task_id))
         else:
+            # ここで保存した版はゲート未判定の途中版。到達度が記録済みの
+            # 最良版があれば、成果物（index.html）だけ最良版に差し替える。
+            # partial.txt は触らない（「続きを作る」の再開土台を壊さない）。
+            _best_note, _best_path = _restore_best_artifact(task_id, None)
+            if _best_path:
+                art_path = _best_path
             db_exec("UPDATE tasks SET status='failed', result=?, artifact_path=?, updated_at=? WHERE id=?",
-                    ("ゲームは未完成のまま保存しました（%s）。「続きを作る」ボタンで続きを生成できます。\n開く：%s" % (error or "生成上限", url), art_path, now_iso(), task_id))
+                    ("ゲームは未完成のまま保存しました（%s）。「続きを作る」ボタンで続きを生成できます。%s\n開く：%s" % (error or "生成上限", _best_note, url), art_path, now_iso(), task_id))
         return
     # 完成判定は決定的プローブ（＋静的チェック＋スモーク）。プレイテストは参考スコアのみ。
     # 修正ループ上限5周。同じ失敗2回でパッチを重ねず関数を作り直すよう指示する。
     smoke_ok, smoke_detail, play_detail, _fail_lines = _probe_gate(task_id, assembled, js)
+    # 最良版の保持（2026-12-09, task 106）: この周の到達度を記録し、
+    # これまでで最良なら版を保持する。後の周が悪化しても、ループを
+    # 使い切った時点で最良版を成果物に戻す（壊れた版を残さない）。
+    _score = _gate_score(smoke_ok, smoke_detail, _fail_lines)
+    _record_best(task_id, attempt, _score, smoke_detail, js)
+    _record_last_gate(task_id, attempt, _score, smoke_detail)
     if not smoke_ok:
         _same = 0
         if gp is not None:
@@ -853,11 +1580,28 @@ def run_game_task(task, resume=False, attempt=1):
         if attempt < 5:
             retry_task = dict(task)
             retry_task["spec_sheet"] = sheet
+            # 失敗行は1行300字・合計1,600字までに切り詰める（タスク104：
+            # プローブ失敗行の「実際」JSONが1行約1,100字×6行で user が
+            # 7,591字になり、Worker の1メッセージ上限4,000字を超えて
+            # 全エンジンで INVALID_MESSAGES になった）。元の依頼文は
+            # base_content に保持し、_extra を累積させない。
+            _fail_short, _used = [], 0
+            for _ln in _fail_lines:
+                _s = _ln if len(_ln) <= 300 else _ln[:300] + "…（省略）"
+                if _used + len(_s) + 1 > 1600:
+                    break
+                _fail_short.append(_s)
+                _used += len(_s) + 1
             _extra = ("\n【重要】前回の生成では検証で次の問題が出ました（固定形式）：\n%s\n"
-                      "この問題を絶対に起こさないこと。使う名前はすべて先頭で宣言すること。" % "\n".join(_fail_lines))
+                      "この問題を絶対に起こさないこと。使う名前はすべて先頭で宣言すること。" % "\n".join(_fail_short))
             if _same >= 2:
                 _extra += "\n【作り直し指示】同じ失敗が2回目です。パッチを重ねず、関係する関数を丸ごと作り直してください。"
-            retry_task["content"] = task["content"] + _extra
+            _ledger_fields = _ledger_declared_fields(task_id)
+            if _ledger_fields:
+                _extra += "\n" + _gamestate_form_note(_ledger_fields)
+            _base_content = task.get("base_content") or task["content"]
+            retry_task["base_content"] = _base_content
+            retry_task["content"] = _base_content + _extra
             partial = os.path.join(_artifact_dir(task_id), "partial.txt")
             if os.path.exists(partial):
                 os.unlink(partial)
@@ -865,17 +1609,29 @@ def run_game_task(task, resume=False, attempt=1):
                     ("検証でエラー（%s）を検出したため、作り直しています（%d周目／上限5周）。" % (smoke_detail, attempt + 1), now_iso(), task_id))
             run_game_task(retry_task, resume=False, attempt=attempt + 1)
             return
+        _best = _load_best(task_id)
+        _best_note = ""
+        if _best and _best["score"] > _score:
+            try:
+                art_path = _save_game(task_id, _best["js"],
+                                      shell.replace("/*__GAME_CODE__*/", _best["js"]))
+                _best_note = ("\n（修正ループ中の最良版＝第%d周の生成物（到達度：%s）を成果物として残しました。"
+                              "最後の周の生成物はこれより悪化していたため破棄しました）"
+                              % (_best["attempt"], _best["detail"]))
+            except Exception:
+                pass
         db_exec("UPDATE tasks SET status='failed', result=?, artifact_path=?, updated_at=? WHERE id=?",
-                ("ゲームは生成できましたが、5周の修正ループでも検証を通らなかったため完成とは言いません。落ちた項目：\n%s\n開く（現状）：%s" % ("\n".join(_fail_lines), url), art_path, now_iso(), task_id))
+                ("ゲームは生成できましたが、5周の修正ループでも検証を通らなかったため完成とは言いません。落ちた項目：\n%s%s\n開く（現状）：%s" % ("\n".join(_fail_lines), _best_note, url), art_path, now_iso(), task_id))
         return
     note = ""
+    shion_status = "pass"
     try:
         chk_task = dict(task)
         if sheet:
             chk_task["content"] = task["content"] + "\n\n【仕様シート】\n" + sheet
-        ngs = _checklist_verify(chk_task, js)
-        if ngs is None:
-            note = "\n（仕様チェックは応答がなかったため未実施です）"
+        shion_status, ngs = _checklist_verify(chk_task, js)
+        if shion_status != "pass":
+            note = "\n（仕様チェックは %s のため未実施です）" % shion_status
         if ngs and not task.get("auto_fixed"):
             db_exec("UPDATE tasks SET auto_fixed=1, updated_at=? WHERE id=?", (now_iso(), task_id))
             fix_id = db_exec(
@@ -885,7 +1641,31 @@ def run_game_task(task, resume=False, attempt=1):
             threading.Thread(target=run_task, args=(fix_id,), daemon=True).start()
             note = "\n仕様チェックで %d 件の不足が見つかったため、自動で修正タスク（#%d）を作成しました：\n%s" % (len(ngs), fix_id, "\n".join(ngs))
     except Exception:
-        pass
+        # Phase 1: an exception inside the checklist step means the
+        # check did not pass; it must not fall through to 'done'.
+        shion_status = "error"
+    if shion_status != "pass":
+        # Phase 1 item 3 (2026-12-08): Shion's spec check erroring or
+        # not running blocks completion (task 102's hole). The status
+        # is recorded in gate.json, kept distinct from PASS.
+        try:
+            import json as _json_s
+            _gj = os.path.join(_artifact_dir(task_id), "gate.json")
+            _grec = {}
+            if os.path.exists(_gj):
+                _grec = _json_s.load(open(_gj, encoding="utf-8"))
+            _grec["shion_check"] = {"status": shion_status, "at": now_iso(),
+                                    "detail": "仕様チェックが %s のため完成判定をブロック" % shion_status}
+            with open(_gj, "w", encoding="utf-8") as _gf:
+                _json_s.dump(_grec, _gf, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        _best_note, _best_path = _restore_best_artifact(task_id, _score)
+        if _best_path:
+            art_path = _best_path
+        db_exec("UPDATE tasks SET status='failed', result=?, artifact_path=?, updated_at=? WHERE id=?",
+                ("ゲームは生成でき、プローブは合格しましたが、検証役シオンの仕様チェックが %s（エラー／未実施）だったため完成とは言いません。チェックが正常に通った時点で完成にできます。%s\n開く（現状）：%s" % (shion_status, _best_note, url), art_path, now_iso(), task_id))
+        return
     _lib_note = ""
     if gp is not None:
         try:
@@ -932,14 +1712,37 @@ def _extract_functions(code):
             j += 1
         if j < len(code):
             out[m.group(1)] = (m.start(), j + 1)
+    # __gameState だけの例外（2026-12-09, task 105/P8）: P8 は代入形
+    # window.__gameState = function(){...} を必須とするため、この
+    # 関数に限り代入形も関数ブロックとして認識する。他の関数の
+    # 代入形は従来通り認識しない（例外を広げない）。
+    for m in _re.finditer(r"(?:window\s*\.\s*)?__gameState\s*=\s*function\s*\([^)]*\)\s*\{", code):
+        i = m.end() - 1
+        depth = 0
+        j = i
+        while j < len(code):
+            if code[j] == "{":
+                depth += 1
+            elif code[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j < len(code):
+            end = j + 1
+            if end < len(code) and code[end] == ";":
+                end += 1
+            out["__gameState"] = (m.start(), end)
     return out
 
 
 
 def _patch_prompt(task, code, funcs):
     """Private AI のメッセージ上限に収まるよう、修正に必要な関数だけを渡す。
-    上限は 2026-12-08 に実測：合計（system+user）4,000字は通過、4,096字は
-    INVALID_MESSAGES で拒否。余裕を見て合計3,950字以内を目安にする。"""
+    上限の実態（2026-12-09 に Worker 側バリデーションで確定）：制限は
+    合計ではなく「1メッセージあたり4,000字」。合計は20,000字まで別枠。
+    パッチの system は短い（~150字）ため、user を3,700字に抑えれば
+    1メッセージ上限に余裕を持って収まる。"""
     import re as _re
     first_fn = min((v[0] for v in funcs.values()), default=len(code))
     head = code[:first_fn][:700]
@@ -967,13 +1770,20 @@ def _patch_prompt(task, code, funcs):
         "関数一覧：%s" % ", ".join(sorted(funcs.keys())),
         "宣言部：\n%s\n既存の宣言一覧：\n%s" % (head, decl_text),
     ]
-    # Total prompt budget (measured 2026-12-08): the Private AI API
-    # accepts a system+user total of 4,000 chars but rejects 4,096 with
-    # INVALID_MESSAGES. The employee persona + patch-mode note is ~150
-    # chars, so the user text is capped at 3,700 to keep the total
-    # under ~3,950. (The pre-review figure was 3,300, which left too
-    # little room to show whole functions and forced partial
-    # regeneration of unseen function tails.)
+    # 台帳宣言フィールドがあるゲームでは、P8 の必須形（代入形）を
+    # パッチ指示にも明記する（2026-12-09, task 105/106：生成時の契約文に
+    # だけ入っていたため、パッチで裸の宣言形に書き換わり P8 が
+    # 繰り返し発火した）。
+    _ledger_fields = _ledger_declared_fields(task.get("patch_of"))
+    if _ledger_fields and "__gameState" in funcs:
+        parts.append(_gamestate_form_note(_ledger_fields))
+    # Prompt budget: the binding limit is per-message (4,000 chars per
+    # message in the Private AI Worker's validation; total cap is
+    # 20,000). The 2026-12-08 note read this as a system+user total,
+    # which task 104 disproved (a 5,533-char total passed, a single
+    # 7,591-char user message was rejected by every engine). The
+    # employee persona + patch-mode note is ~150 chars, so the user
+    # text is capped at 3,700 to stay under the per-message limit.
     budget = 3700 - sum(len(p) for p in parts)
     for _, _, name, body in chosen:
         if budget <= 200:
@@ -1042,12 +1852,24 @@ def run_patch_task(task):
     blocks = []
     line_candidate = None
     line_allowed = []
-    engines_try = [builder["engine"], pick_engine("gemini")]
+    # OpenRouter は最後の手段（2026-12-09、GAME_LAST_RESORT_ENGINES）：
+    # EMPTY_RESPONSE が慢性で成功率が低いため、候補内では末尾に回し、
+    # 先行候補がすべて使えなかった場合の最終候補としてだけ足す。
+    _cands = []
+    for _e in (builder["engine"], pick_engine("gemini")):
+        if _e and _e not in _cands:
+            _cands.append(_e)
+    engines_try = ([e for e in _cands if e not in GAME_LAST_RESORT_ENGINES]
+                   + [e for e in _cands if e in GAME_LAST_RESORT_ENGINES])
+    if "openrouter" not in engines_try:
+        engines_try.append("openrouter")
     for attempt_i, eng in enumerate(engines_try):
         ut = user_text
         if attempt_i > 0:
             ut = user_text + "\n\n【重要】前回は形式が合わず失敗しました。新しい関数は40行以内・コメントなしで短くし、必ず === REPLACE: 関数名 === で始めてください。"
-        content, error = _gen_call(task_id, builder, eng, system, ut, "patch" if attempt_i == 0 else "patch-retry")
+        # 一時エラー（INVALID_MESSAGES等）は同一エンジンで再試行して
+        # から次のエンジンへ（2026-12-09、タスク103の事象への対処）
+        content, error = _gen_call_retry_engine(task_id, builder, eng, system, ut, "patch" if attempt_i == 0 else "patch-retry")
         if rg is not None and content:
             _edits = rg.parse_line_blocks(content)
             if _edits:
@@ -1153,8 +1975,23 @@ def run_patch_task(task):
         db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
                 ("修正後の自動テストでエラー（%s）が出たため、元のファイルに戻しました。" % smoke_detail, now_iso(), task_id))
         return
+    _probe_note = ""
     if "consumeTap" in new_code and 'id="game"' in new_code and gp is not None:
         # パッチのたびにそのゲームの全プローブを再実行する（完成判定はこちら）
+        # 到達度比較（2026-12-09, task 106）: 適用前の合格数を先に測り、
+        # 候補の合格数がそれ未満なら悪化として破棄する。適用前が全合格
+        # でないゲームへの改善パッチ（合格数が減らない）は、全合格で
+        # なくても最良版として採用する（従来は少しでも不合格だと
+        # 改善分まで破棄されていた）。
+        _base_counts = None
+        _tmp_base = os.path.join(base_dir, "index.base-tmp.html")
+        try:
+            with open(_tmp_base, "w", encoding="utf-8") as _f:
+                _f.write(code)
+            _base_counts = _probe_counts(base_id, _tmp_base)
+        finally:
+            if os.path.exists(_tmp_base):
+                os.unlink(_tmp_base)
         _tmp_probe = os.path.join(base_dir, "index.probe-tmp.html")
         try:
             with open(_tmp_probe, "w", encoding="utf-8") as _f:
@@ -1163,7 +2000,19 @@ def run_patch_task(task):
         finally:
             if os.path.exists(_tmp_probe):
                 os.unlink(_tmp_probe)
-        if _p_ok is False:
+        _cand_counts = None
+        if _p_results:
+            _cand_counts = (bool(_p_ok),
+                            sum(1 for r in _p_results if r.get("ok")),
+                            len(_p_results))
+        _not_worse = (_base_counts is not None and _cand_counts is not None
+                      and _cand_counts[1] >= _base_counts[1])
+        if _p_ok is False and _not_worse:
+            _probe_note = ("\nプローブ到達度： %d/%d → %d/%d（悪化していないため最良版として採用しました。"
+                           "全合格ではないため、ゲーム自体は未完成のままです）"
+                           % (_base_counts[1], _base_counts[2],
+                              _cand_counts[1], _cand_counts[2]))
+        if _p_ok is False and not _not_worse:
             try:
                 with open(os.path.join(base_dir, "failed-patch-%d.html" % task_id), "w", encoding="utf-8") as _ff:
                     _ff.write(new_code)
@@ -1177,6 +2026,29 @@ def run_patch_task(task):
             db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
                     ("修正後のプローブで不合格となったため、元のファイルに戻しました。\n%s" % "\n".join(_lines), now_iso(), task_id))
             return
+        # Phase 1 (2026-12-08): the same coverage gate as new games —
+        # a patch must not complete a game whose frozen spec still has
+        # rules with no probe, or only initial_state probes.
+        if _p_ok is True and hasattr(gp, "probe_coverage"):
+            _pcov = None
+            try:
+                _pcov = gp.probe_coverage(base_id)
+            except Exception:
+                _pcov = None
+            if _pcov is not None and not _pcov.get("ok"):
+                try:
+                    with open(os.path.join(base_dir, "failed-patch-%d.html" % task_id), "w", encoding="utf-8") as _ff:
+                        _ff.write(new_code)
+                except Exception:
+                    pass
+                _lines = gp.coverage_failures(_pcov)
+                try:
+                    gp.record_failure(base_id, _lines)
+                except Exception:
+                    pass
+                db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
+                        ("修正後のプローブ対応ゲートで不合格となったため、元のファイルに戻しました。\n%s" % "\n".join(_lines), now_iso(), task_id))
+                return
     # Item 5 (2026-12-08): per-patch version snapshot (before/after/
     # diff/gate result + restore instructions) before overwriting.
     # Effect review item 5 (2026-12-08): the gate record keeps
@@ -1233,9 +2105,279 @@ def run_patch_task(task):
             pass
     names = ", ".join(n for n, _ in blocks)
     db_exec("UPDATE tasks SET status='done', result=?, artifact_path=?, updated_at=? WHERE id=?",
-            ("修正しました（関数：%s）。\n開く：/artifacts/%d/%s%s%s" % (names, base_id, _ver_note, _asset_note, _obs_note), base_path, now_iso(), task_id))
+            ("修正しました（関数：%s）。\n開く：/artifacts/%d/%s%s%s" % (names, base_id, _ver_note, _asset_note, _obs_note + _probe_note), base_path, now_iso(), task_id))
     db_exec("INSERT INTO memories (employee_id, kind, content, created_at) VALUES (?,?,?,?)",
             (builder["id"], "patch", "タスク#%dの修正：%s（%s）" % (base_id, task["content"][:200], names), now_iso()))
+
+
+# ------------------------------------------------- resume-from-best ----
+# Resume route (2026-12-09): start from the best surviving code of an
+# earlier game task instead of regenerating from scratch. The spec /
+# ledger / frozen probes of the source task are reused (no spec-sheet
+# or spec-generation AI calls), and only the still-failing rules are
+# fed to the existing patch route (run_patch_task) in a loop. One
+# round costs roughly one patch-generation call, versus 60-75 calls
+# for a full regeneration.
+RESUME_MAX_PATCH_ROUNDS = 5
+
+
+def _resume_base_code(src_id):
+    """Pick the base code for a resume. Returns (kind, payload, label):
+    kind is 'js' (bare game JS) or 'html' (assembled HTML).
+    Priority: best_js.txt -> partial.txt -> index.html.
+    Note: best_js.txt only exists for tasks generated after the
+    best-version keeping landed (task 107+). Older tasks (e.g. 106)
+    only keep their final round, so the label says honestly which
+    file the base came from."""
+    d = _artifact_dir(src_id)
+    p = os.path.join(d, "best_js.txt")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            js = f.read()
+        if js.strip():
+            return "js", js, "best_js.txt（最良版保持）"
+    for name in ("partial.txt", "index.html"):
+        p = os.path.join(d, name)
+        if not os.path.exists(p):
+            continue
+        with open(p, encoding="utf-8") as f:
+            data = f.read()
+        if not data.strip():
+            continue
+        if "<html" in data[:2000] or 'id="game"' in data:
+            return "html", data, "%s（組み立て済みHTML）" % name
+        return "js", data, "%s（最終周のJS）" % name
+    return None, None, None
+
+
+def _seed_resume_base(task, src_id):
+    """Create the seed (patch target) task for a resume and copy the
+    source task's spec / ledger / frozen probes into it. No AI calls:
+    copying plus the deterministic brace rescue only.
+    Returns (seed_id, info) or (None, reason)."""
+    import shutil as _shutil
+    src_dir = _artifact_dir(src_id)
+    for req in ("spec.json", "probes.json"):
+        if not os.path.exists(os.path.join(src_dir, req)):
+            return None, "元タスク#%d に %s が無いため再開できません" % (src_id, req)
+    kind, payload, label = _resume_base_code(src_id)
+    if payload is None:
+        return None, "元タスク#%d に土台にできるコードが残っていません" % src_id
+    rescued = False
+    if kind == "js":
+        js = payload
+        syn_status, _, _ = _syntax_check(js)
+        if syn_status == "fail":
+            rebalanced = _rebalance_functions(js)
+            if rebalanced:
+                js = rebalanced
+                rescued = True
+        try:
+            assembled = _load_shell().replace("/*__GAME_CODE__*/", js)
+        except Exception:
+            return None, "土台ファイル（game_shell.html）が見つかりません"
+    else:
+        assembled = payload
+    seed_id = db_exec(
+        "INSERT INTO tasks (title, content, assignee, engine, verify, kind, status, created_at, updated_at) VALUES (?,?,?,?,?,'artifact','failed',?,?)",
+        ("再開土台：タスク#%d" % src_id,
+         "再開タスク#%d の土台として自動作成。このタスク自体は実行しません。" % task["id"],
+         "kai", EMP_BY_ID["kai"]["engine"], 0, now_iso(), now_iso()))
+    seed_dir = _artifact_dir(seed_id)
+    os.makedirs(seed_dir, exist_ok=True)
+    for name in ("spec.json", "requirements.json", "probes.json",
+                 "probes.sha256", "spec.txt"):
+        sp = os.path.join(src_dir, name)
+        if os.path.exists(sp):
+            _shutil.copyfile(sp, os.path.join(seed_dir, name))
+    with open(os.path.join(seed_dir, "index.html"), "w", encoding="utf-8") as f:
+        f.write(assembled)
+    # Patch-route convention: the base partial.txt holds assembled HTML.
+    with open(os.path.join(seed_dir, "partial.txt"), "w", encoding="utf-8") as f:
+        f.write(assembled)
+    info = {"seed_id": seed_id, "base_label": label, "rescued": rescued,
+            "base_kind": kind}
+    return seed_id, info
+
+
+def run_resume_task(task):
+    """Resume a game from the best surviving code of an earlier task.
+    Reuses the source task's frozen spec/probes (no spec AI calls) and
+    loops the existing patch route over the still-failing rules only.
+    Completion mirrors run_game_task: probes all pass + coverage gate
+    + Shion checklist pass."""
+    import json as _json
+    import shutil as _shutil
+    task_id = task["id"]
+    src_id = task.get("resume_from")
+    db_exec("UPDATE tasks SET status='running', updated_at=? WHERE id=?",
+            (now_iso(), task_id))
+
+    def _fail(msg):
+        db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
+                (msg, now_iso(), task_id))
+
+    src_rows = db_query("SELECT * FROM tasks WHERE id = ?", (src_id,))
+    if not src_rows:
+        _fail("再開元のタスク#%s が見つかりません。" % src_id)
+        return
+    src_task = src_rows[0]
+    seed_id, info = _seed_resume_base(task, src_id)
+    if seed_id is None:
+        _fail(info)
+        return
+    seed_dir = _artifact_dir(seed_id)
+    seed_index = os.path.join(seed_dir, "index.html")
+    own_dir = _artifact_dir(task_id)
+    os.makedirs(own_dir, exist_ok=True)
+    for name in ("spec.json", "requirements.json", "probes.json",
+                 "probes.sha256", "spec.txt"):
+        sp = os.path.join(seed_dir, name)
+        if os.path.exists(sp):
+            _shutil.copyfile(sp, os.path.join(own_dir, name))
+
+    def _evaluate():
+        if gp is None:
+            return None, "no game_probe", []
+        return gp.run_probes(seed_id, seed_index)
+
+    ok, detail, results = _evaluate()
+    counts = _probe_counts(seed_id, seed_index)
+    history = [{"round": 0, "detail": detail, "counts": counts}]
+    best_passed = counts[1] if counts else -1
+    no_improve = 0
+    rounds = 0
+    while ok is not True and rounds < RESUME_MAX_PATCH_ROUNDS:
+        fail_lines = (gp.format_probe_failures(results)
+                      if gp is not None else [detail])
+        _fail_short, _used = [], 0
+        for _ln in fail_lines:
+            _s = _ln if len(_ln) <= 300 else _ln[:300] + "…（省略）"
+            if _used + len(_s) + 1 > 1600:
+                break
+            _fail_short.append(_s)
+            _used += len(_s) + 1
+        fix = (task.get("content") or "").strip()
+        fix_content = (
+            ((fix + "\n\n") if fix else "")
+            + "【再開タスクの自動修正 %d周目】土台（タスク#%d 由来）の未合格ルールだけを直してください。対象外の関数は変更しないこと。\n%s"
+            % (rounds + 1, src_id, "\n".join(_fail_short)))
+        patch_id = db_exec(
+            "INSERT INTO tasks (title, content, assignee, engine, verify, kind, patch_of, status, created_at, updated_at) VALUES (?,?,?,?,0,'artifact',?,'queued',?,?)",
+            ("再開修正：タスク#%d（%d周目）" % (src_id, rounds + 1),
+             fix_content, "kai", EMP_BY_ID["kai"]["engine"], seed_id,
+             now_iso(), now_iso()))
+        patch_rows = db_query("SELECT * FROM tasks WHERE id = ?", (patch_id,))
+        run_patch_task(patch_rows[0])
+        rounds += 1
+        ok, detail, results = _evaluate()
+        counts = _probe_counts(seed_id, seed_index)
+        history.append({"round": rounds, "detail": detail,
+                        "counts": counts, "patch_task": patch_id})
+        passed = counts[1] if counts else -1
+        if passed > best_passed:
+            best_passed = passed
+            no_improve = 0
+        else:
+            no_improve += 1
+            if no_improve >= 2:
+                break
+    with open(seed_index, encoding="utf-8") as f:
+        final_html = f.read()
+    art_path = os.path.join(own_dir, "index.html")
+    with open(art_path, "w", encoding="utf-8") as f:
+        f.write(final_html)
+    # Keep a JS partial for this task too when it can be split back out
+    # of the shell deterministically (so 「続きを作る」 stays usable).
+    try:
+        _shell = _load_shell()
+        _pre, _post = _shell.split("/*__GAME_CODE__*/")
+        if final_html.startswith(_pre) and final_html.endswith(_post):
+            with open(os.path.join(own_dir, "partial.txt"), "w", encoding="utf-8") as f:
+                f.write(final_html[len(_pre):len(final_html) - len(_post)])
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(own_dir, "resume.json"), "w", encoding="utf-8") as f:
+            _json.dump({"source_task": src_id, "seed_task": seed_id,
+                        "base": info, "rounds": rounds, "history": history},
+                       f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    url = "/artifacts/%d/" % task_id
+    _hist_txt = " → ".join(
+        ("%d/%d" % (h["counts"][1], h["counts"][2])) if h.get("counts")
+        else (h.get("detail") or "?") for h in history)
+    head = ("タスク#%d の土台（%s%s）から再開しました。仕様・台帳・プローブは元タスクのものを再利用（仕様生成のAI呼び出しなし）。\nプローブ到達度の推移：%s（修正ループ %d周）"
+            % (src_id, info["base_label"],
+               "、波かっこ救済で構文修復" if info["rescued"] else "",
+               _hist_txt, rounds))
+    if ok is not True:
+        fail_lines = (gp.format_probe_failures(results)
+                      if gp is not None else [detail])
+        _fail("ゲームは再開しましたが、修正ループでも検証を通らなかったため完成とは言いません。\n%s\n土台タスク：#%d（版スナップショットは土台側の versions/ にあります）\n残りの不合格：\n%s\n開く（現状）：%s"
+              % (head, seed_id, "\n".join(fail_lines), url))
+        # _fail() above sets no artifact_path; set it now.
+        db_exec("UPDATE tasks SET artifact_path=?, updated_at=? WHERE id=?",
+                (art_path, now_iso(), task_id))
+        return
+    if gp is not None and hasattr(gp, "probe_coverage"):
+        _pcov = None
+        try:
+            _pcov = gp.probe_coverage(seed_id)
+        except Exception:
+            _pcov = None
+        if _pcov is not None and not _pcov.get("ok"):
+            db_exec("UPDATE tasks SET status='failed', result=?, artifact_path=?, updated_at=? WHERE id=?",
+                    ("プローブは合格しましたが、対応ゲートで不合格のため完成とは言いません。\n%s\n%s\n開く（現状）：%s"
+                     % (head, "\n".join(gp.coverage_failures(_pcov)), url),
+                     art_path, now_iso(), task_id))
+            return
+    # Shion checklist, mirroring run_game_task's completion gate.
+    sheet = ""
+    _sheet_path = os.path.join(seed_dir, "spec.txt")
+    if os.path.exists(_sheet_path):
+        with open(_sheet_path, encoding="utf-8") as f:
+            sheet = f.read()
+    chk_task = dict(src_task)
+    if sheet:
+        chk_task["content"] = src_task["content"] + "\n\n【仕様シート】\n" + sheet
+    shion_status, ngs = _checklist_verify(chk_task, final_html)
+    if shion_status != "pass":
+        try:
+            _gj = os.path.join(own_dir, "gate.json")
+            _grec = {}
+            if os.path.exists(_gj):
+                _grec = _json.load(open(_gj, encoding="utf-8"))
+            _grec["shion_check"] = {"status": shion_status, "at": now_iso(),
+                                    "detail": "仕様チェックが %s のため完成判定をブロック" % shion_status}
+            with open(_gj, "w", encoding="utf-8") as _gf:
+                _json.dump(_grec, _gf, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        db_exec("UPDATE tasks SET status='failed', result=?, artifact_path=?, updated_at=? WHERE id=?",
+                ("プローブは全合格しましたが、検証役シオンの仕様チェックが %s（エラー／未実施）だったため完成とは言いません。\n%s\n開く（現状）：%s"
+                 % (shion_status, head, url), art_path, now_iso(), task_id))
+        return
+    note = ""
+    if ngs and not task.get("auto_fixed"):
+        db_exec("UPDATE tasks SET auto_fixed=1, updated_at=? WHERE id=?",
+                (now_iso(), task_id))
+        fix_id = db_exec(
+            "INSERT INTO tasks (title, content, assignee, engine, verify, kind, patch_of, status, created_at, updated_at) VALUES (?,?,?,?,0,'artifact',?,'queued',?,?)",
+            ("自動修正：%s" % task["title"],
+             "次の不足を直してください：\n" + "\n".join(ngs),
+             "kai", EMP_BY_ID["kai"]["engine"], seed_id, now_iso(), now_iso()))
+        threading.Thread(target=run_task, args=(fix_id,), daemon=True).start()
+        note = ("\n仕様チェックで %d 件の不足が見つかったため、土台への自動修正タスク（#%d）を作成しました：\n%s"
+                % (len(ngs), fix_id, "\n".join(ngs)))
+    result = ("ゲームを再開して完成しました（担当：カイ、土台：タスク#%d）。\n%s\n完成判定：決定的プローブ全合格（%s）＋対応ゲート＋仕様チェック合格。\n開く：%s%s"
+              % (src_id, head, detail, url, note))
+    db_exec("UPDATE tasks SET status='done', result=?, artifact_path=?, updated_at=? WHERE id=?",
+            (result, art_path, now_iso(), task_id))
+    db_exec("INSERT INTO memories (employee_id, kind, content, created_at) VALUES (?,?,?,?)",
+            ("kai", "artifact", "%s：タスク#%d から再開してゲームを作成（%s）"
+             % (task["title"], src_id, url), now_iso()))
 
 
 def run_artifact_task(task, resume=False, attempt=1):
@@ -1284,36 +2426,13 @@ def run_artifact_task(task, resume=False, attempt=1):
                 "完成したら最後に <!--END--> を付け、終わらなければ <!--CONTINUE--> を付けてください。\n\n依頼：%s\n\nファイル先頭（宣言部）：\n%s\n\n前回の末尾：\n%s"
                 % (task["title"], code[:1000], code[-2500:])
             )
-        content, error = None, None
-        attempts = 0
-        while attempts < 3:
-            engine = rotation[0] if rotation else builder["engine"]
-            content, error = _gen_call(task_id, builder, engine, system, user_text, "part")
-            attempts += 1
-            if content:
-                gen_calls += 1
-                break
-            if error in ("ENGINE_QUOTA_EXHAUSTED", "PROVIDER_QUOTA") and engine in rotation and len(rotation) > 1:
-                rotation.remove(engine)  # 枠切れエンジンはこの実行の持ち回りから外し、次のエンジンで同じ部品を取り直す
-                continue
-            if error and error.startswith("PROVIDER_HTTP_5") and engine in rotation and len(rotation) > 1:
-                rotation.remove(engine)  # 一時的な5xxのエンジンも持ち回りから外して次で取り直す（2026-12-04：gemini 503対策）
-                continue
-            if error == "EMPTY_RESPONSE" and engine in rotation and len(rotation) > 1:
-                rotation.remove(engine)  # 空応答のエンジンも持ち回りから外し、次のエンジンで取り直す（2026-12-04：openrouter/freeの空応答対策）
-                continue
-            if error == "EMPTY_RESPONSE":
-                retry_user = "前回の出力が空でした。依頼「%s」の単一HTMLファイルについて、%sコードだけを出力してください。前置き禁止。" % (
-                    task["title"], "前回の末尾に続く" if code else "最初から")
-                if code:
-                    retry_user += "\n\n前回の末尾：\n%s" % code[-900:]
-                content, error = _gen_call(task_id, builder, engine, system, retry_user, "part-retry")
-                gen_calls += 1
-                if content:
-                    gen_calls += 0  # retry分は上で加算済み扱いにしない
-                break
-            break
-        gen_calls += 0
+        # 一時エラーは同一エンジン再試行→次のエンジンへ（2026-12-09、
+        # _gen_call_resilient）。従来の空応答専用リトライ文は、同一
+        # エンジン再試行に統合した。
+        content, error = _gen_call_resilient(task_id, builder, rotation,
+                                             system, user_text, "part")
+        if content:
+            gen_calls += 1
         if not content:
             break
         chunk = _strip_code(content)
@@ -1396,6 +2515,9 @@ def run_task(task_id):
         if not rows:
             return
         task = rows[0]
+        if task.get("resume_from"):
+            run_resume_task(task)
+            return
         if task.get("patch_of"):
             run_patch_task(task)
             return
@@ -1449,8 +2571,23 @@ def run_task(task_id):
     except Exception as e:
         import traceback
         traceback.print_exc()
-        db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
-                ("内部エラー：%s" % type(e).__name__, now_iso(), task_id))
+        _msg = "内部エラー：%s" % type(e).__name__
+        _apath = None
+        try:
+            _t = locals().get("task")
+            if _t and _t.get("kind") == "artifact" and not _t.get("patch_of") and _is_game(_t):
+                _best_note, _best_path = _restore_best_artifact(task_id, None)
+                if _best_path:
+                    _msg += _best_note
+                    _apath = _best_path
+        except Exception:
+            pass
+        if _apath:
+            db_exec("UPDATE tasks SET status='failed', result=?, artifact_path=?, updated_at=? WHERE id=?",
+                    (_msg, _apath, now_iso(), task_id))
+        else:
+            db_exec("UPDATE tasks SET status='failed', result=?, updated_at=? WHERE id=?",
+                    (_msg, now_iso(), task_id))
 
 
 @app.route("/api/tasks", methods=["POST"])
@@ -1473,11 +2610,19 @@ def create_task():
     if patch_of:
         kind = "artifact"
         assignee = "kai"
+    resume_from = body.get("resume_from")
+    try:
+        resume_from = int(resume_from) if resume_from else None
+    except Exception:
+        resume_from = None
+    if resume_from:
+        kind = "artifact"
+        assignee = "kai"
     if kind == "artifact" and assignee not in ("kai",):
         assignee = "kai"
     task_id = db_exec(
-        "INSERT INTO tasks (title, content, assignee, engine, verify, kind, patch_of, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?, 'queued',?,?)",
-        (title, content, assignee, EMP_BY_ID[assignee]["engine"], verify, kind, patch_of, now_iso(), now_iso()),
+        "INSERT INTO tasks (title, content, assignee, engine, verify, kind, patch_of, resume_from, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?, 'queued',?,?)",
+        (title, content, assignee, EMP_BY_ID[assignee]["engine"], verify, kind, patch_of, resume_from, now_iso(), now_iso()),
     )
     threading.Thread(target=run_task, args=(task_id,), daemon=True).start()
     return jsonify({"ok": True, "task_id": task_id, "assignee": assignee, "kind": kind})

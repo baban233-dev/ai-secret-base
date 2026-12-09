@@ -11,8 +11,8 @@
       "pattern_id": "P2",
       "name": "undeclared_name",
       "description": "name used without any declaration (invented names)",
-      "count": 4,
-      "last_seen": "2026-12-08T20:58:16"
+      "count": 18,
+      "last_seen": "2026-12-09T09:05:42"
     },
     {
       "pattern_id": "P3",
@@ -25,8 +25,8 @@
       "pattern_id": "P4",
       "name": "enemy_floating",
       "description": "spawned enemy y must equal ground_top(700) - enemy height",
-      "count": 0,
-      "last_seen": null
+      "count": 1,
+      "last_seen": "2026-12-09T09:06:17"
     },
     {
       "pattern_id": "P5",
@@ -39,15 +39,15 @@
       "pattern_id": "P6",
       "name": "function_size",
       "description": "one function must fit in 1,900 chars (target 1,700); oversized functions (drawing, collision, ...) must be split into several smaller functions and rebuilt",
-      "count": 0,
-      "last_seen": null
+      "count": 5,
+      "last_seen": "2026-12-09T09:06:17"
     },
     {
       "pattern_id": "P7",
       "name": "write_only_state",
       "description": "effect-state variable written by gameplay code but never read by gameplay code (assignments, init, the __gameState exposure and HUD/display reads do not count): the effect is not connected to the game (task65: shotLevel/playerSpeed)",
-      "count": 0,
-      "last_seen": null
+      "count": 1,
+      "last_seen": "2026-12-09T09:06:17"
     }
   ],
   "failures": [
@@ -86,6 +86,285 @@
       "function": "__gameState",
       "task_id": 102,
       "at": "2026-12-08T20:58:16"
+    },
+    {
+      "pattern_id": "P6",
+      "rule_id": "P6",
+      "expected": "1関数は1900字以内（目安1700字）に収めること。超える場合は、その関数を丸ごと長く作り直すのではなく、役割ごとに複数の小さな関数へ分割して作り直すこと",
+      "actual": "関数 update が 3357 字で上限 1900 字を超過",
+      "function": "update",
+      "task_id": 104,
+      "at": "2026-12-09T02:57:40"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: l",
+      "function": "drawEnemy",
+      "task_id": 104,
+      "at": "2026-12-09T02:57:40"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: en",
+      "function": "drawEnemy",
+      "task_id": 104,
+      "at": "2026-12-09T02:57:40"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: drawRing",
+      "function": "draw",
+      "task_id": 104,
+      "at": "2026-12-09T02:57:40"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: drawPlayerGloves",
+      "function": "draw",
+      "task_id": 104,
+      "at": "2026-12-09T02:57:40"
+    },
+    {
+      "pattern_id": "P6",
+      "rule_id": "P6",
+      "expected": "1関数は1900字以内（目安1700字）に収めること。超える場合は、その関数を丸ごと長く作り直すのではなく、役割ごとに複数の小さな関数へ分割して作り直すこと",
+      "actual": "関数 draw が 1925 字で上限 1900 字を超過",
+      "function": "draw",
+      "task_id": 105,
+      "at": "2026-12-09T03:21:21"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState returns the ledger-declared state fields (playerHp, enemyHp)",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 105,
+      "at": "2026-12-09T03:21:21"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState returns the ledger-declared state fields (playerHp, enemyHp)",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 105,
+      "at": "2026-12-09T03:22:40"
+    },
+    {
+      "pattern_id": "P6",
+      "rule_id": "P6",
+      "expected": "1関数は1900字以内（目安1700字）に収めること。超える場合は、その関数を丸ごと長く作り直すのではなく、役割ごとに複数の小さな関数へ分割して作り直すこと",
+      "actual": "関数 updateCombat が 1925 字で上限 1900 字を超過",
+      "function": "updateCombat",
+      "task_id": 105,
+      "at": "2026-12-09T03:24:14"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState returns the ledger-declared state fields (playerHp, enemyHp)",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 105,
+      "at": "2026-12-09T03:24:14"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState returns the ledger-declared state fields (playerHp, enemyHp)",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 105,
+      "at": "2026-12-09T03:26:06"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState returns the ledger-declared state fields (playerHp, enemyHp)",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 105,
+      "at": "2026-12-09T03:28:15"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: rgba",
+      "function": "drawUI",
+      "task_id": 105,
+      "at": "2026-12-09T03:28:15"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState は台帳が宣言した状態フィールド（playerHp, enemyHp）を全て返すこと。定義は必ず代入形 「window.__gameState = function(){ return { ..., playerHp: playerHp, enemyHp: enemyHp }; }」で window に付けること。裸の function __gameState() 宣言は不可（チェック側・土台側は代入形しか認識しない）",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 106,
+      "at": "2026-12-09T05:28:34"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState は台帳が宣言した状態フィールド（playerHp, enemyHp）を全て返すこと。定義は必ず代入形 「window.__gameState = function(){ return { ..., playerHp: playerHp, enemyHp: enemyHp }; }」で window に付けること。裸の function __gameState() 宣言は不可（チェック側・土台側は代入形しか認識しない）",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 106,
+      "at": "2026-12-09T05:29:44"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: enemyAttackPhaseTimer",
+      "function": "init",
+      "task_id": 106,
+      "at": "2026-12-09T05:29:44"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: enemyRecoil",
+      "function": "init",
+      "task_id": 106,
+      "at": "2026-12-09T05:29:44"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: messageText",
+      "function": "init",
+      "task_id": 106,
+      "at": "2026-12-09T05:29:44"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: messageTimer",
+      "function": "init",
+      "task_id": 106,
+      "at": "2026-12-09T05:29:44"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: flashTimer",
+      "function": "init",
+      "task_id": 106,
+      "at": "2026-12-09T05:29:44"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState は台帳が宣言した状態フィールド（playerHp, enemyHp）を全て返すこと。定義は必ず代入形 「window.__gameState = function(){ return { ..., playerHp: playerHp, enemyHp: enemyHp }; }」で window に付けること。裸の function __gameState() 宣言は不可（チェック側・土台側は代入形しか認識しない）",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 106,
+      "at": "2026-12-09T05:31:02"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState は台帳が宣言した状態フィールド（playerHp, enemyHp）を全て返すこと。定義は必ず代入形 「window.__gameState = function(){ return { ..., playerHp: playerHp, enemyHp: enemyHp }; }」で window に付けること。裸の function __gameState() 宣言は不可（チェック側・土台側は代入形しか認識しない）",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 107,
+      "at": "2026-12-09T06:32:36"
+    },
+    {
+      "pattern_id": "P6",
+      "rule_id": "P6",
+      "expected": "1関数は1900字以内（目安1700字）に収めること。超える場合は、その関数を丸ごと長く作り直すのではなく、役割ごとに複数の小さな関数へ分割して作り直すこと",
+      "actual": "関数 update が 2629 字で上限 1900 字を超過",
+      "function": "update",
+      "task_id": 107,
+      "at": "2026-12-09T06:34:25"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: tx",
+      "function": "init",
+      "task_id": 109,
+      "at": "2026-12-09T09:05:42"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: ty",
+      "function": "init",
+      "task_id": 109,
+      "at": "2026-12-09T09:05:42"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: lY",
+      "function": "drawGloveHands",
+      "task_id": 109,
+      "at": "2026-12-09T09:05:42"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: x",
+      "function": "draw",
+      "task_id": 109,
+      "at": "2026-12-09T09:05:42"
+    },
+    {
+      "pattern_id": "P4",
+      "rule_id": null,
+      "expected": "enemy spawn y == 500 (ground 700 - height 200)",
+      "actual": "enemy spawn y == 250",
+      "function": "updateCombat",
+      "task_id": 109,
+      "at": "2026-12-09T09:06:17"
+    },
+    {
+      "pattern_id": "P6",
+      "rule_id": "P6",
+      "expected": "1関数は1900字以内（目安1700字）に収めること。超える場合は、その関数を丸ごと長く作り直すのではなく、役割ごとに複数の小さな関数へ分割して作り直すこと",
+      "actual": "関数 updateInput が 2008 字で上限 1900 字を超過",
+      "function": "updateInput",
+      "task_id": 109,
+      "at": "2026-12-09T09:06:17"
+    },
+    {
+      "pattern_id": "P7",
+      "rule_id": null,
+      "expected": "効果の状態変数は、代入だけでなく発射・移動などの遊び側の処理から参照されること（書いたが読まれていない変数は、効果が遊びに効いていない）",
+      "actual": "変数 actionMsg は遊び側で一度も参照されていない（代入・初期化・状態公開・描画以外での参照がゼロ）",
+      "function": "updateInput",
+      "task_id": 109,
+      "at": "2026-12-09T09:06:17"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState は台帳が宣言した状態フィールド（playerHp, enemyHp）を全て返すこと。定義は必ず代入形 「window.__gameState = function(){ return { ..., playerHp: playerHp, enemyHp: enemyHp }; }」で window に付けること。裸の function __gameState() 宣言は不可（チェック側・土台側は代入形しか認識しない）",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 109,
+      "at": "2026-12-09T09:09:20"
     }
   ]
 }

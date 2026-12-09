@@ -28,6 +28,21 @@ Checks (conservative, to avoid false positives on working games):
                         were incremented on item pickup while the firing /
                         movement code never referenced them, so the effect
                         changed nothing a player could feel.
+  P8 gamestate_fields : state fields declared by the requirement
+                        ledger (requirements.json hp_fields /
+                        state_fields, e.g. playerHp/enemyHp) are not
+                        returned by the generated code's __gameState.
+                        Task 104: the code defined no __gameState of
+                        its own, the shell fallback answered instead,
+                        and HP probes observed null. Only applies to
+                        tasks that have a requirements.json.
+                        Task 105: a bare `function __gameState()`
+                        declaration is also a failure — the required
+                        form is the assignment
+                        `window.__gameState = function(){...}`, and
+                        the failure text states that form explicitly
+                        (with the declared field names) so the repair
+                        loop can converge on it.
 Each failure is a dict: {pattern_id, rule_id, expected, actual, function}
 Failures are also accumulated into bug_patterns.json by record_failures().
 """
@@ -485,6 +500,90 @@ def static_check(code, record=False, task_id=None):
 
     # --- P7: write-only effect state (2026-12-08 effect review) ---
     failures.extend(_p7_write_only_state(js))
+
+    # --- P8: ledger-declared state fields exposed via __gameState ---
+    # (2026-12-09, task 104: the requirement ledger declared hp_fields
+    # playerHp/enemyHp, but the generated code never defined its own
+    # __gameState, so only the shell fallback answered and every HP
+    # probe observed null.) Applies only when the task's
+    # requirements.json declares fields; older tasks (59/65) have no
+    # requirements.json and are untouched.
+    if task_id is not None:
+        _declared_fields = []
+        try:
+            _req_path = os.path.join(BASE_DIR, "artifacts",
+                                     "task-%d" % task_id, "requirements.json")
+            if os.path.exists(_req_path):
+                with open(_req_path, encoding="utf-8") as _rf:
+                    _req = json.load(_rf)
+                for _v in (_req.get("hp_fields") or {}).values():
+                    if isinstance(_v, str) and _v not in _declared_fields:
+                        _declared_fields.append(_v)
+                for _v in (_req.get("state_fields") or []):
+                    if isinstance(_v, str) and _v not in _declared_fields:
+                        _declared_fields.append(_v)
+        except Exception:
+            _declared_fields = []
+        if _declared_fields:
+            _spans, _keys = _game_state_spans(js)
+            # Shorthand keys (`return { playerHp, enemyHp }`) carry no
+            # ':' for the span scan to catch; parse return objects too.
+            for _a, _b in _spans:
+                _seg = js[_a:_b]
+                _rm = re.search(r"return\s*\{", _seg)
+                if not _rm:
+                    continue
+                _i = _seg.find("{", _rm.start())
+                _depth, _j = 0, _i
+                while _j < len(_seg):
+                    if _seg[_j] == "{":
+                        _depth += 1
+                    elif _seg[_j] == "}":
+                        _depth -= 1
+                        if _depth == 0:
+                            break
+                    _j += 1
+                _obj = _seg[_i + 1:_j]
+                _depth = 0
+                _entries, _cur = [], ""
+                for _ch in _obj:
+                    if _ch in "([{":
+                        _depth += 1
+                    elif _ch in ")]}":
+                        _depth -= 1
+                    if _ch == "," and _depth == 0:
+                        _entries.append(_cur)
+                        _cur = ""
+                    else:
+                        _cur += _ch
+                if _cur.strip():
+                    _entries.append(_cur)
+                for _e in _entries:
+                    _km = re.match(r"\s*(?:\.\.\.)?([A-Za-z_$][\w$]*)", _e)
+                    if _km:
+                        _keys.add(_km.group(1))
+            _missing = [f for f in _declared_fields if f not in _keys]
+            if _missing:
+                # Task 105: the code returned the fields from a bare
+                # `function __gameState()` declaration, which this
+                # check (and the shell fallback) do not recognise, and
+                # the old feedback never said WHICH form is required,
+                # so the repair loop could not converge in 5 rounds.
+                # State the mandatory assignment form, with the actual
+                # field names, in the feedback itself.
+                _form = ("window.__gameState = function(){ return { ..., %s }; }"
+                         % ", ".join("%s: %s" % (f, f) for f in _declared_fields))
+                failures.append({
+                    "pattern_id": "P8", "rule_id": None,
+                    "expected": "__gameState は台帳が宣言した状態フィールド"
+                                "（%s）を全て返すこと。定義は必ず代入形 "
+                                "「%s」で window に付けること。"
+                                "裸の function __gameState() 宣言は不可"
+                                "（チェック側・土台側は代入形しか認識しない）"
+                                % (", ".join(_declared_fields), _form),
+                    "actual": "__gameState does not return: %s"
+                              % ", ".join(_missing),
+                    "function": "__gameState"})
 
     # --- P2: undeclared names (conservative token scan) ---
     declared, _ = _declared_names(js)

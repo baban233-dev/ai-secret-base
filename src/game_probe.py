@@ -41,8 +41,13 @@ def build_spec(task, sheet=""):
     """Fix a rule-ID spec from the request + spec sheet (deterministic,
     no AI call). Unknown genres still get start/score/game-over rules."""
     text = "%s\n%s\n%s" % (task.get("title", ""), task.get("content", ""), sheet or "")
-    genre = "横スクロールアクション" if ("横スクロール" in text or "踏" in text) else \
-            "シューティング" if "シューティング" in text or "撃" in text else "ゲーム"
+    # Phase 2 (2026-12-08): genre words are matched on negation-stripped
+    # text only ("横スクロールではありません" must not classify a game
+    # as a side-scroller; task 102). Genre is no longer the entrance to
+    # requirement extraction; see build_requirements().
+    det = _strip_negations(text)
+    genre = "横スクロールアクション" if ("横スクロール" in det or "踏" in det) else \
+            "シューティング" if "シューティング" in det or "撃" in det else "ゲーム"
     controls = []
     if "タップ" in text:
         controls.append("タップでジャンプ/決定")
@@ -55,8 +60,8 @@ def build_spec(task, sheet=""):
         rules.append({"id": "R%d" % (len(rules) + 1), "kind": kind,
                       "description": desc, "expected": expected,
                       "function": function})
-    is_shooter = ("グラディウス" in text or "横スクロールシューティング" in text
-                  or ("パワーアップ" in text and "ミサイル" in text))
+    is_shooter = ("グラディウス" in det or "横スクロールシューティング" in det
+                  or ("パワーアップ" in det and "ミサイル" in det))
     if is_shooter:
         genre = "横スクロールシューティング"
         controls = ["指をスライドで移動（タッチ中は自動射撃）"]
@@ -89,18 +94,18 @@ def build_spec(task, sheet=""):
             "rules": rules, "fixed_at": _now(),
             "source": "request+spec_sheet (AI生成前の固定、承認不要)",
         }
-    m = re.search(r"踏[^。\n]*?\+?\s*(\d+)\s*点", text)
-    if "踏" in text:
+    m = re.search(r"踏[^。\n]*?\+?\s*(\d+)\s*点", det)
+    if "踏" in det:
         pts = int(m.group(1)) if m else 100
         add("stomp", "敵を踏むと+%d点で敵が消滅する" % pts,
             {"score_delta": pts, "enemy_removed": True}, "handleCollision")
-    if ("横から" in text) or ("接触" in text and "ゲームオーバー" in text):
+    if ("横から" in det) or ("接触" in det and "ゲームオーバー" in det):
         add("side_hit", "敵に横から当たるとゲームオーバー",
             {"gameOver": True}, "handleCollision")
-    if "穴" in text or "落下" in text:
+    if "穴" in det or "落下" in det:
         add("hole_fall", "穴に落ちると落下してゲームオーバー",
             {"gameOver": True, "falls": True}, "update")
-    m2 = re.search(r"スコア|点数", text)
+    m2 = re.search(r"スコア|点数", det)
     if m2 and not any(r["kind"] == "stomp" for r in rules):
         add("score", "対象を取ると点数が増える", {"score_increases": True}, "update")
     add("initial_state", "開始直後はゲームオーバーでなくスコア0",
@@ -283,13 +288,39 @@ def build_probes(spec):
             "probes": probes}
 
 
-def create_spec_and_probes(task_id, task, sheet=""):
+def create_spec_and_probes(task_id, task, sheet="", ai_extract=None):
     """Write spec.json + probes.json + freeze hash. Returns (spec, probes_doc).
     Never includes probe contents in any generation prompt."""
     spec = build_spec(dict(task, id=int(task_id)), sheet)
     probes_doc = build_probes(spec)
     d = _artifact_dir(task_id)
     os.makedirs(d, exist_ok=True)
+    # Phase 2 (2026-12-08): requirement ledger. Always built and saved
+    # as requirements.json. Legacy genres (side-scroller / shooter)
+    # keep their established spec+probes untouched; for anything else
+    # the ledger becomes the spec, so an unknown genre no longer
+    # collapses to an initial-state-only probe set (task 102).
+    try:
+        ledger = build_requirements(dict(task, id=int(task_id)), sheet,
+                                    ai_extract=ai_extract)
+    except Exception as _e:
+        ledger = None
+        print("requirement ledger failed: %r" % _e, flush=True)
+    if ledger:
+        try:
+            with open(os.path.join(d, "requirements.json"), "w", encoding="utf-8") as f:
+                json.dump(ledger, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        _legacy = (spec.get("genre") == "横スクロールシューティング"
+                   or any(r.get("kind") in ("stomp", "side_hit", "hole_fall")
+                          for r in spec.get("rules", [])))
+        if not _legacy:
+            _lspec, _lprobes = ledger_spec_and_probes(task_id, ledger)
+            if _lspec and _lprobes:
+                spec, probes_doc = _lspec, _lprobes
+                spec["requirements_file"] = "requirements.json"
+                spec["extraction"] = ledger.get("extraction")
     with open(os.path.join(d, "spec.json"), "w", encoding="utf-8") as f:
         json.dump(spec, f, ensure_ascii=False, indent=2)
     ppath = os.path.join(d, "probes.json")
@@ -316,11 +347,12 @@ def probes_frozen_ok(task_id):
 
 
 # -------------------------------------------------------------- probes ----
-def _run_probes_raw(task_id, html_path, mutant=None):
+def _run_probes_raw(task_id, html_path, mutant=None, probes_path=None):
     """Run probes.js once (optionally with a PROBE_MUTANT sabotage mode).
-    Returns (verdict, results)."""
+    Returns (verdict, results). probes_path overrides the artifact
+    dir's probes.json (temp-copy evaluations, Phase 3)."""
     d = _artifact_dir(task_id)
-    ppath = os.path.join(d, "probes.json")
+    ppath = probes_path or os.path.join(d, "probes.json")
     env = dict(os.environ)
     if mutant:
         env["PROBE_MUTANT"] = mutant
@@ -388,10 +420,12 @@ def format_probe_failures(results):
 
 
 # ------------------------------------------------- gate record (item 5) ----
-_INTERNAL_FIELDS = ("shotLevel", "speedVal", "shield", "kills", "score")
+_INTERNAL_FIELDS = ("shotLevel", "speedVal", "shield", "kills", "score",
+                    "hp_player", "hp_enemy")
 _OBSERVED_FIELDS = ("bullets_count", "items_count", "items_valid",
                     "items_drawn", "boss_present", "draw_player",
-                    "shield_frame", "player_x", "player_y")
+                    "shield_frame", "player_x", "player_y",
+                    "draw_sig", "bar_w")
 
 
 def summarize_gate(results):
@@ -431,6 +465,85 @@ def summarize_gate(results):
             observed.setdefault(rid, {}).update(och)
     return {"internal_state_changes": internal,
             "observed_differences": observed}
+
+
+def probe_coverage(task_id):
+    """Phase 1 (2026-12-08 mechanism review): requirement <-> probe
+    coverage for one task, read from its frozen spec.json + probes.json.
+
+    Returns None when either file is missing (caller keeps the legacy
+    no-probe path). Otherwise a dict:
+      rules           rule IDs declared in spec.json, in order
+      covered         rule IDs with at least one probe assigned
+      uncovered       rule IDs with NO probe assigned (item 1 blocker)
+      probe_kinds     kinds of the probes present
+      behavioural     number of probes that are not initial_state
+      initial_only    True when every probe is initial_state (item 2)
+      ok              True only when uncovered is empty AND not
+                      initial_only (and at least one rule/probe exists)
+    """
+    d = _artifact_dir(task_id)
+    spath = os.path.join(d, "spec.json")
+    ppath = os.path.join(d, "probes.json")
+    if not os.path.exists(spath) or not os.path.exists(ppath):
+        return None
+    try:
+        spec = json.load(open(spath, encoding="utf-8"))
+        pdoc = json.load(open(ppath, encoding="utf-8"))
+    except Exception as e:
+        return {"ok": False, "error": "spec/probes unreadable: %s" % e,
+                "rules": [], "covered": [], "uncovered": [],
+                "probe_kinds": [], "behavioural": 0, "initial_only": False}
+    rules = [r.get("id") for r in (spec.get("rules") or []) if r.get("id")]
+    probes = pdoc.get("probes") or []
+    covered = sorted({p.get("rule_id") for p in probes if p.get("rule_id")})
+    uncovered = [rid for rid in rules if rid not in covered]
+    kinds = [p.get("kind") for p in probes]
+    behavioural = sum(1 for k in kinds if k != "initial_state")
+    initial_only = bool(probes) and behavioural == 0
+    ok = bool(rules) and not uncovered and not initial_only
+    return {"ok": ok, "rules": rules, "covered": covered,
+            "uncovered": uncovered, "probe_kinds": kinds,
+            "behavioural": behavioural, "initial_only": initial_only,
+            "total_probes": len(probes)}
+
+
+def coverage_failures(cov):
+    """Fixed-format failure lines for a probe_coverage() result."""
+    lines = []
+    if not cov:
+        return lines
+    for rid in cov.get("uncovered") or []:
+        lines.append("ルールID: %s / 期待: そのルールに最低1件のプローブが"
+                     "割り当たっていること / 実際: プローブ未対応（対応率100%%必須）"
+                     " / 関数: build_probes" % rid)
+    if cov.get("initial_only"):
+        lines.append("ルールID: - / 期待: 振る舞いを検証するプローブが"
+                     "最低1件あること / 実際: プローブが initial_state 種別の"
+                     "み（振る舞い検証0件） / 関数: build_probes")
+    if cov.get("error"):
+        lines.append("ルールID: - / 期待: spec.json/probes.json が読めること"
+                     " / 実際: %s / 関数: probe_coverage" % cov["error"])
+    return lines
+
+
+def observed_warning(results):
+    """Phase 1 item 4 (warning only, never a blocker): returns a warning
+    string when a probe run saw no observable difference at all (every
+    expectation rested on internal state), else None. Kept as a warning
+    because some legitimate probes (e.g. gameOver transitions) are not
+    captured by the observed-field set."""
+    if not results:
+        return None
+    try:
+        summary = summarize_gate(results)
+    except Exception:
+        return None
+    if summary.get("observed_differences"):
+        return None
+    return ("警告（完成はブロックしない）: このプローブ実行では観測可能な差"
+            "（描画テキスト・描画・座標変化など）を1つも見ていない。"
+            "合否は内部状態の変化のみに基づく。")
 
 
 def record_failure(task_id, failure_lines):
@@ -645,3 +758,606 @@ def mutant_check(task_id, html_path, target_kinds=("item", "powerup")):
         if not caught:
             all_ok = False
     return all_ok, report
+
+
+# ------------------------------------------------ Phase 2: requirements ----
+_NEG_MARKERS = ("ではありません", "ではない", "じゃありません", "入れない",
+                "は禁止", "禁止です", "しません", "しないでください")
+
+
+def _strip_negations(text):
+    """Remove negated clauses so keyword matching never treats
+    'Xではありません / Xは入れない' as a request for X (task 102)."""
+    out = []
+    for part in re.split(r"(?<=[。\n])", text or ""):
+        if any(m in part for m in _NEG_MARKERS):
+            frags = re.split(r"[、,]", part)
+            if frags and any(m in frags[-1] for m in _NEG_MARKERS):
+                continue  # the whole enumeration is negated
+            kept = [f for f in frags
+                    if not any(m in f for m in _NEG_MARKERS)]
+            out.append("、".join(kept))
+        else:
+            out.append(part)
+    return "".join(out)
+
+
+REQ_CATEGORIES = ("input_response", "state_transition", "visible_feedback",
+                  "opponent_autonomy", "collision", "win_lose",
+                  "hold_release", "directional", "ui_sync", "initial")
+
+
+def _tap_areas(text):
+    """Button rectangles explicitly specified in the request, e.g.
+    'Aボタン領域 x=30,y=690,w=90,h=90' or '左避けボタン領域 x=0,...'."""
+    areas = {}
+    for m in re.finditer(r"([A-Z])\s*ボタン領域\s*x=(\d+)\s*,\s*y=(\d+)\s*,\s*w=(\d+)\s*,\s*h=(\d+)", text or ""):
+        areas[m.group(1)] = {"x": int(m.group(2)), "y": int(m.group(3)),
+                             "w": int(m.group(4)), "h": int(m.group(5))}
+    for m in re.finditer(r"(左避け|右避け)ボタン[^x\n]{0,16}x=(\d+)\s*,\s*y=(\d+)\s*,\s*w=(\d+)\s*,\s*h=(\d+)", text or ""):
+        areas[m.group(1)] = {"x": int(m.group(2)), "y": int(m.group(3)),
+                             "w": int(m.group(4)), "h": int(m.group(5))}
+    return areas
+
+
+def build_requirements(task, sheet="", ai_extract=None):
+    """Requirement ledger (Phase 2, 2026-12-08): one ID'd requirement
+    per request element, extracted on the verification side (never by
+    the code-generation role). Deterministic extraction first; a
+    single AI extraction attempt only when inputs or a win/lose
+    requirement are missing; otherwise a marked minimum fallback set
+    (initial + input response + win/lose)."""
+    raw = "%s\n%s\n%s" % (task.get("title", ""), task.get("content", ""),
+                            sheet or "")
+    det = _strip_negations(raw)
+    areas = _tap_areas(raw)
+    hp_fields = {}
+    if "playerHp" in raw:
+        hp_fields["player"] = "playerHp"
+    if "enemyHp" in raw:
+        hp_fields["enemy"] = "enemyHp"
+    reqs = []
+    seen = set()
+
+    def add(category, description, precondition, action, expected_state,
+            observable, input_=None, tap_area=None):
+        key = (category, description)
+        if key in seen:
+            return None
+        seen.add(key)
+        r = {"id": "Q%d" % (len(reqs) + 1), "category": category,
+             "description": description, "precondition": precondition,
+             "action": action, "expected_state": expected_state,
+             "observable": observable, "input": input_,
+             "tap_area": tap_area}
+        reqs.append(r)
+        return r
+
+    add("initial", "開始直後はゲームオーバーでなく初期状態であること",
+        "ゲーム開始直後", "なし", "gameOver=false", "初期画面が描画される")
+    # explicit key assignments: Aキー=左パンチ / Yキー+左矢印キー=左避け
+    for m in re.finditer(r"([A-Z])\s*キー(?:\+([^\s=、]{1,14}))?\s*[=＝]\s*([^、\n。／]{2,30})", det):
+        key, plus, desc = m.group(1), m.group(2), m.group(3).strip()
+        combo = ("+" + plus) if plus else ""
+        if "ガード" in desc:
+            add("hold_release",
+                "%sキー%s：%s（押している間だけ有効）" % (key, combo, desc),
+                "相手の攻撃が当たる瞬間", "%sキーを押し続ける" % key,
+                "体力が減らない", "ガード表示が出て体力ゲージが減らない",
+                key, areas.get(key))
+        elif "避" in desc:
+            add("directional", "%sキー%s：%s" % (key, combo, desc),
+                "相手の攻撃が来る", "%sキー%sで避ける" % (key, combo),
+                "避けた方向によって被弾/回避が決まる",
+                "キャラがその方向へ傾いてずれる", key, areas.get(key))
+        else:
+            add("input_response", "%sキー：%s" % (key, desc),
+                "ゲーム中", "%sキーを押す" % key, "対応する行動が発動する",
+                "画面上の行動と状態変化", key, areas.get(key))
+    # screen buttons that got no key mapping above
+    for name, area in areas.items():
+        if len(name) == 1 and not any(r.get("input") == name for r in reqs):
+            add("input_response", "%sボタン：タップで対応する行動" % name,
+                "ゲーム中", "%sボタンをタップ" % name, "対応する行動が発動する",
+                "画面上の行動と状態変化", name, area)
+    if "ガード" in det and not any(r["category"] == "hold_release" for r in reqs):
+        add("hold_release", "ガード中はダメージを受けない",
+            "相手の攻撃が当たる瞬間", "ガード入力を押し続ける",
+            "体力が減らない", "体力ゲージが減らない")
+    if ("避け" in det or "回避" in det) and not any(r["category"] == "directional" for r in reqs):
+        add("directional", "避ける方向によって被弾/回避が変わる",
+            "相手の攻撃が来る", "左右へ避ける",
+            "攻撃と反対方向なら無事・同じ方向なら被弾",
+            "キャラの傾きと体力変化")
+    if re.search(r"(相手|敵)は[^。\n]{0,30}(攻撃|撃つ|動く|出現)", det) or \
+            ("相手" in det and "攻撃" in det and "ごとに" in det):
+        add("opponent_autonomy", "相手/敵が一定間隔で自律的に攻撃・行動する",
+            "プレイヤーが何もしない", "時間経過を待つ",
+            "相手が行動し状況が変化する", "相手の動き・攻撃の表示")
+    if re.search(r"体力|HP|ヒットポイント", det):
+        add("state_transition", "攻撃が当たると相手の体力が減る",
+            "相手の体力がある", "攻撃を当てる", "相手の体力（enemyHp）が減る",
+            "相手の体力ゲージと数字が減る")
+        if re.search(r"被弾|食らう|ダメージを受け", det):
+            add("state_transition", "相手の攻撃が当たるとプレイヤーの体力が減る",
+                "プレイヤーの体力がある", "相手の攻撃を受ける",
+                "プレイヤーの体力（playerHp）が減る",
+                "プレイヤーの体力ゲージと被弾表示")
+    if re.search(r"ゲージ|メーター", det):
+        add("ui_sync", "体力ゲージと残り数字が実際の体力と連動して変化する",
+            "体力が変化する場面", "攻撃を当てる/受ける",
+            "表示が内部の体力と一致する", "ゲージの長さと数字の変化")
+    if re.search(r"勝ち|勝利|負け|敗北|ゲームオーバー", det):
+        add("win_lose", "勝敗条件を満たすと勝敗が決まり表示される",
+            "どちらかの体力が尽きる直前", "最後の一撃を当てる/受ける",
+            "gameOver=true になり勝敗が表示される", "WIN/LOSE の表示")
+    if re.search(r"当たる|接触", det):
+        add("collision", "攻撃/接触が当たったときに結果（ダメージ等）が発生する",
+            "対象同士が重なる", "当てる/接触させる", "当たった結果が反映される",
+            "相手ののけぞり等の反応")
+    if re.search(r"表示|光る|のけぞり|エフェクト", det):
+        add("visible_feedback", "当たる/守る/避けると画面にフィードバック表示が出る",
+            "各行動の発生時", "攻撃・ガード・回避を行う",
+            "フィードバックが描画される", "GUARD/DODGE等のテキストや色の変化")
+    if re.search(r"スコア|点数|当てた回数", det):
+        add("state_transition", "当てた回数/スコアが増える",
+            "攻撃が当たる", "攻撃を当てる", "scoreが増える", "スコア表示の変化")
+
+    def _has_input():
+        return any(r["category"] in ("input_response", "hold_release",
+                                     "directional") for r in reqs)
+
+    def _has_winlose():
+        return any(r["category"] == "win_lose" for r in reqs)
+
+    extraction = "deterministic"
+    ai_used = False
+    if (not _has_input() or not _has_winlose()) and ai_extract is not None:
+        try:
+            extra = ai_extract(raw)
+        except Exception:
+            extra = None
+        if extra:
+            ai_used = True
+            for e in extra:
+                if not isinstance(e, dict):
+                    continue
+                cat = e.get("category")
+                if cat not in REQ_CATEGORIES:
+                    continue
+                add(cat, str(e.get("description") or cat)[:120],
+                    str(e.get("precondition") or "-")[:80],
+                    str(e.get("action") or "-")[:80],
+                    str(e.get("expected_state") or "-")[:120],
+                    str(e.get("observable") or "-")[:120],
+                    e.get("input"))
+    if not _has_input() or not _has_winlose():
+        if not _has_input():
+            add("input_response", "主要入力（タップ/キー）でゲームが反応する",
+                "ゲーム中", "主要入力を与える", "何らかの状態・描画が変化する",
+                "画面の変化")
+        if not _has_winlose():
+            add("win_lose", "勝敗/終了条件でゲームが終了する",
+                "終了条件の直前", "終了条件を満たす", "gameOver=true になる",
+                "終了表示")
+        extraction = "deterministic+ai+fallback" if ai_used else "fallback_minimum"
+    elif ai_used:
+        extraction = "deterministic+ai"
+    ledger = {"task_id": task.get("id"), "title": task.get("title", ""),
+              "created_at": _now(),
+              "source": "requirement ledger (Phase 2, verification side)",
+              "extraction": extraction, "hp_fields": hp_fields,
+              "requirements": reqs}
+    if "fallback" in extraction:
+        ledger["fallback_note"] = (
+            "決定的抽出（＋AI抽出）でも入力/勝敗の要求が不足した分を、"
+            "最小セット（初期状態＋入力反応＋勝敗）で補った。この台帳の"
+            "プローブは最小限であり、不足分は対応ゲートで扱う。")
+    return ledger
+
+
+def _req_action(req):
+    """Best observable action for a requirement: tap its button area,
+    press its key, else tap the screen centre."""
+    area = req.get("tap_area")
+    if area:
+        cx = area["x"] + area["w"] // 2
+        cy = area["y"] + area["h"] // 2
+        return [{"type": "pointerdown", "x": cx, "y": cy, "at_frame": 0},
+                {"type": "pointerup", "x": cx, "y": cy, "at_frame": 8}]
+    key = req.get("input")
+    if key and len(str(key)) == 1 and str(key).isalpha():
+        code = "Key" + str(key).upper()
+        return [{"type": "keydown", "code": code, "at_frame": 0},
+                {"type": "keyup", "code": code, "at_frame": 8}]
+    return [{"type": "pointerdown", "x": 240, "y": 400, "at_frame": 0},
+            {"type": "pointerup", "x": 240, "y": 400, "at_frame": 8}]
+
+
+def _main_action(ledger):
+    for r in ledger.get("requirements", []):
+        if r["category"] == "input_response":
+            return _req_action(r)
+    return _req_action({})
+
+
+def _hp_target(req):
+    """Decide whose HP a damage requirement reduces. Returns
+    "player", "enemy", or None when it cannot be decided
+    deterministically (the caller must then leave the requirement
+    uncovered so the coverage gate stops it, never guess).
+
+    Task 103 R9: the requirement '相手の攻撃が当たるとプレイヤーの
+    体力が減る' (the opponent's attack hits -> the PLAYER's HP drops)
+    was misread as an enemy-HP requirement because the sentence starts
+    with 相手 — the attacker, not the HP owner. The decider is the HP
+    field named for the HP that decreases (expected_state first),
+    never the actor mentioned first."""
+    text = "%s %s" % (req.get("expected_state") or "",
+                      req.get("description") or "")
+    has_p = "playerHp" in text
+    has_e = "enemyHp" in text
+    if has_p and not has_e:
+        return "player"
+    if has_e and not has_p:
+        return "enemy"
+    if has_p and has_e:
+        return None
+    if re.search(r"(プレイヤー|自分|自機)[^。]{0,12}(体力|HP)[^。]{0,8}減", text):
+        return "player"
+    if re.search(r"(相手|敵)[^。]{0,8}(体力|HP)[^。]{0,8}減", text):
+        return "enemy"
+    if "被弾" in text:
+        # In this ledger's vocabulary 被弾 always means the player
+        # side takes the hit.
+        return "player"
+    return None
+
+
+def build_probes_from_requirements(ledger, rule_ids):
+    """One probe per ledger requirement, built from the genre-free
+    probe-type skeletons in probe_types.json. Expectations are limited
+    to what probes.js can observe: __gameState public values (incl.
+    playerHp/enemyHp), drawn texts and the draw signature. A
+    requirement whose effect cannot be observed gets a probe that
+    fails rather than one that silently passes."""
+    reqs = ledger.get("requirements") or []
+    hp = ledger.get("hp_fields") or {}
+    base = {"enemies": [], "obstacles": [], "score": 0, "gameOver": False}
+    if "player" in hp:
+        base["playerHp"] = 10
+    if "enemy" in hp:
+        base["enemyHp"] = 10
+    main_action = _main_action(ledger)
+    probes = []
+
+    for i, r in enumerate(reqs):
+        rid = rule_ids[i]
+        cat = r["category"]
+
+        def P(kind, setup, actions, frames, expect):
+            probes.append({"rule_id": rid, "req_id": r["id"], "kind": kind,
+                           "function": "update", "setup": setup,
+                           "actions": actions, "frames": frames,
+                           "expect": expect})
+
+        if cat == "initial":
+            P("initial_state", dict(base), [], 2,
+              {"score": 0, "gameOver": False})
+        elif cat == "input_response":
+            P("input_response", dict(base), _req_action(r), 24,
+              {"state_changed": True})
+        elif cat == "hold_release":
+            area = r.get("tap_area")
+            key = r.get("input")
+            if area:
+                cx = area["x"] + area["w"] // 2
+                cy = area["y"] + area["h"] // 2
+                act = [{"type": "pointerdown", "x": cx, "y": cy, "at_frame": 0},
+                       {"type": "pointerup", "x": cx, "y": cy, "at_frame": 190}]
+            elif key and len(str(key)) == 1:
+                code = "Key" + str(key).upper()
+                act = [{"type": "keydown", "code": code, "at_frame": 0},
+                       {"type": "keyup", "code": code, "at_frame": 190}]
+            else:
+                act = []
+            exp = {"player_hp_eq_before": True} if "player" in hp else {"gameOver": False}
+            P("hold_release", dict(base), act, 200, exp)
+        elif cat == "directional":
+            for code in ("ArrowLeft", "ArrowRight"):
+                act = [{"type": "keydown", "code": "KeyY", "at_frame": 0},
+                       {"type": "keydown", "code": code, "at_frame": 0},
+                       {"type": "keyup", "code": code, "at_frame": 10},
+                       {"type": "keyup", "code": "KeyY", "at_frame": 10}]
+                P("directional", dict(base), act, 24, {"state_changed": True})
+        elif cat == "opponent_autonomy":
+            P("opponent_autonomy", dict(base), [], 260, {"state_changed": True})
+        elif cat == "state_transition":
+            target = _hp_target(r)
+            hp_related = ("体力" in r["description"] or "HP" in r["description"]
+                          or "体力" in (r.get("expected_state") or "")
+                          or "HP" in (r.get("expected_state") or ""))
+            if target == "enemy" and "enemy" in hp:
+                P("state_transition", dict(base), main_action, 24,
+                  {"enemy_hp_lt_before": True})
+            elif target == "player" and "player" in hp:
+                P("state_transition", dict(base), [], 260,
+                  {"player_hp_lt_before": True})
+            elif hp_related and target is None:
+                # Whose HP drops cannot be decided: emit no probe so
+                # the coverage gate flags this rule as uncovered
+                # instead of a guessed expectation passing/failing
+                # for the wrong reason (task 103 R9 fix, 2026-12-09).
+                r["probe_unresolved"] = "hp_target_ambiguous"
+            elif hp_related and target is not None and target not in hp:
+                r["probe_unresolved"] = "hp_field_not_declared"
+            else:
+                P("state_transition", dict(base), main_action, 24,
+                  {"state_changed": True})
+        elif cat == "ui_sync":
+            exp = {"text_changed": True}
+            # Only tie the gauge probe to a specific HP when the
+            # target is decidable (task 103 R9 class of bug): the
+            # main action is the player's attack, so an enemy target
+            # is observable here; anything else is judged by the
+            # display text change alone, never by a guessed HP.
+            if _hp_target(r) == "enemy" and "enemy" in hp:
+                exp["enemy_hp_lt_before"] = True
+            P("ui_sync", dict(base), main_action, 24, exp)
+        elif cat == "visible_feedback":
+            P("visible_feedback", dict(base), main_action, 24,
+              {"draw_changed": True})
+        elif cat == "collision":
+            if any(w in r["description"] for w in ("パンチ", "攻撃", "当てる")):
+                P("collision", dict(base), main_action, 24,
+                  {"state_changed": True})
+            else:
+                setup = dict(base)
+                setup["player"] = {"x": 200, "y": 600, "w": 48, "h": 64}
+                setup["enemies"] = [{"x": 205, "y": 610, "w": 56, "h": 56,
+                                     "alive": True}]
+                P("collision", setup, [], 4, {"state_changed": True})
+        elif cat == "win_lose":
+            if "enemy" in hp:
+                s1 = dict(base)
+                s1["enemyHp"] = 1
+                P("win_lose", s1, main_action, 24, {"gameOver": True})
+            if "player" in hp:
+                s2 = dict(base)
+                s2["playerHp"] = 1
+                P("win_lose", s2, [], 260, {"gameOver": True})
+            if "enemy" not in hp and "player" not in hp:
+                P("win_lose", dict(base), main_action, 24,
+                  {"state_changed": True})
+    return probes
+
+
+def ledger_spec_and_probes(task_id, ledger):
+    """Turn a requirement ledger into the spec.json / probes.json pair
+    the existing gates consume (rule IDs R1.. in ledger order)."""
+    reqs = ledger.get("requirements") or []
+    if not reqs:
+        return None, None
+    rules = []
+    for i, r in enumerate(reqs):
+        rules.append({"id": "R%d" % (i + 1), "kind": r["category"],
+                      "description": r["description"],
+                      "expected": {"category": r["category"],
+                                   "observable": r["observable"]},
+                      "function": "update"})
+    spec = {"task_id": task_id, "title": ledger.get("title", ""),
+            "genre": "要求台帳（ジャンル非依存）",
+            "controls": [r["description"] for r in reqs
+                         if r["category"] in ("input_response", "hold_release",
+                                              "directional")],
+            "win_lose": next((r["description"] for r in reqs
+                              if r["category"] == "win_lose"),
+                             "勝敗条件は要求台帳参照"),
+            "rules": rules, "fixed_at": _now(),
+            "source": "requirement ledger (Phase 2)"}
+    doc = {"task_id": task_id, "created_at": _now(),
+           "note": "要求台帳から共通プローブ型で生成（Phase 2）。生成役は編集不可（ハッシュで凍結）",
+           "probes": build_probes_from_requirements(
+               ledger, [r["id"] for r in rules])}
+    unresolved = [{"rule": rules[i]["id"], "req": reqs[i]["id"],
+                   "reason": reqs[i].get("probe_unresolved")}
+                  for i in range(len(reqs)) if reqs[i].get("probe_unresolved")]
+    if unresolved:
+        spec["unresolved_rules"] = unresolved
+    return spec, doc
+
+
+# ------------------------------------------------- Phase 3: learning ----
+PROBE_TYPES_PATH = os.path.join(BASE_DIR, "probe_types.json")
+INCIDENTS_PATH = os.path.join(LIBRARY_DIR, "incidents.json")
+
+
+def load_probe_types():
+    if os.path.exists(PROBE_TYPES_PATH):
+        try:
+            return json.load(open(PROBE_TYPES_PATH, encoding="utf-8"))
+        except Exception:
+            pass
+    return {"version": 1, "types": [
+        {"category": c, "stage": "candidate", "description": "",
+         "skeleton": {}, "history": []} for c in REQ_CATEGORIES]}
+
+
+def save_probe_types(data):
+    data["updated_at"] = _now()
+    with open(PROBE_TYPES_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    return data
+
+
+def register_probe_type(category, description="", skeleton=None):
+    """New probe types always enter as candidate; promotion happens
+    only through evaluate_probe_type_promotions()."""
+    data = load_probe_types()
+    for t in data["types"]:
+        if t["category"] == category:
+            return t
+    t = {"category": category, "stage": "candidate",
+         "description": description, "skeleton": skeleton or {},
+         "history": [{"at": _now(), "event": "candidateとして新規登録"}]}
+    data["types"].append(t)
+    save_probe_types(data)
+    return t
+
+
+def evaluate_probe_type_promotions(evidence):
+    """evidence: [{category, task_id, probe_passed, mutant_detected}].
+    candidate -> validated: one task with pass + mutant detection.
+    validated -> formal: two distinct tasks with pass + detection.
+    One stage per call; never demotes. Returns the list of changes."""
+    data = load_probe_types()
+    by_cat = {}
+    for e in evidence or []:
+        if e.get("probe_passed") and e.get("mutant_detected"):
+            by_cat.setdefault(e["category"], set()).add(e.get("task_id"))
+    changes = []
+    for t in data["types"]:
+        tasks = sorted(x for x in by_cat.get(t["category"], set())
+                       if x is not None)
+        if t["stage"] == "candidate" and len(tasks) >= 1:
+            t["stage"] = "validated"
+            t.setdefault("history", []).append(
+                {"at": _now(), "tasks": tasks,
+                 "event": "validatedへ昇格（プローブ合格＋ミュータント検出の実績）"})
+            changes.append({"category": t["category"], "to": "validated"})
+        elif t["stage"] == "validated" and len(tasks) >= 2:
+            t["stage"] = "formal"
+            t.setdefault("history", []).append(
+                {"at": _now(), "tasks": tasks,
+                 "event": "formalへ昇格（2タスク以上で合格＋検出の実績）"})
+            changes.append({"category": t["category"], "to": "formal"})
+    if changes:
+        save_probe_types(data)
+    return changes
+
+
+def load_incidents():
+    if os.path.exists(INCIDENTS_PATH):
+        try:
+            return json.load(open(INCIDENTS_PATH, encoding="utf-8"))
+        except Exception:
+            pass
+    return {"incidents": []}
+
+
+def register_incident(incident):
+    """Structured failure record (Phase 3): failure_class, symptoms,
+    missed_by, root_causes, new_checks. Idempotent by incident id."""
+    data = load_incidents()
+    ids = [i.get("id") for i in data["incidents"]]
+    if incident.get("id") in ids:
+        data["incidents"][ids.index(incident["id"])].update(incident)
+    else:
+        data["incidents"].append(incident)
+    os.makedirs(LIBRARY_DIR, exist_ok=True)
+    with open(INCIDENTS_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    return incident
+
+
+EXTENDED_MUTANT_MODES = ("no_input", "freeze_enemies", "no_damage",
+                         "ui_freeze", "nan_items", "no_spawn", "draw_bg")
+
+
+def mutant_score(task_id, html_path, probes_path=None, out_path=None,
+                 modes=EXTENDED_MUTANT_MODES):
+    """Phase 3 (2026-12-08): Mutation Score for a probe set. Sabotage
+    runs on the harness only; the game file is never modified. A mode
+    is applicable when at least one probe passed on the original, and
+    detected when at least one originally-passing probe fails under
+    it. Score = detected / applicable modes."""
+    try:
+        _v, orig = _run_probes_raw(task_id, html_path,
+                                   probes_path=probes_path)
+    except Exception as e:
+        return {"error": "original run failed: %s" % e}
+    orig_ok = [bool(r.get("ok")) for r in orig]
+    report = {"task_id": int(task_id), "at": _now(), "modes": {},
+              "original_passed_probes": sum(orig_ok),
+              "total_probes": len(orig_ok)}
+    applicable = detected = 0
+    for mode in modes:
+        try:
+            _v, res = _run_probes_raw(task_id, html_path, mutant=mode,
+                                      probes_path=probes_path)
+        except Exception as e:
+            report["modes"][mode] = {"error": str(e)}
+            continue
+        if not orig_ok or not any(orig_ok):
+            report["modes"][mode] = {"applicable": False,
+                                     "note": "no probe passed on original"}
+            continue
+        applicable += 1
+        m_ok = [bool(r.get("ok")) for r in res]
+        caught = [i for i in range(min(len(orig_ok), len(m_ok)))
+                  if orig_ok[i] and not m_ok[i]]
+        report["modes"][mode] = {"applicable": True,
+                                 "detected": bool(caught),
+                                 "caught_probe_indexes": caught}
+        if caught:
+            detected += 1
+    report["applicable_modes"] = applicable
+    report["detected_modes"] = detected
+    report["mutation_score"] = (detected / applicable) if applicable else None
+    if out_path:
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=2)
+    return report
+
+
+# ------------------------------------------------ Phase 4: observation ----
+OBSERVE_JS = os.path.join(BASE_DIR, "runtime_observe.js")
+
+
+def runtime_observe(task_id, html_path, config=None, out_path=None):
+    """Phase 4 (2026-12-08) runtime observation, kept separate from
+    deterministic probe results. No real browser exists on this host
+    (no chromium / playwright / puppeteer), so observation runs on the
+    probes harness: pointer inputs are fired at the control areas and
+    screen change is measured as draw-call differences instead of
+    screenshots. The record says so honestly (real_browser: false)."""
+    if not os.path.exists(NODE_BIN) or not os.path.exists(OBSERVE_JS):
+        return {"status": "error", "real_browser": False,
+                "error": "observe runner unavailable (node)"}
+    import tempfile
+    cfg_path = None
+    try:
+        args = [NODE_BIN, OBSERVE_JS, html_path]
+        if config:
+            with tempfile.NamedTemporaryFile("w", suffix=".json",
+                                             delete=False,
+                                             encoding="utf-8") as f:
+                json.dump(config, f)
+                cfg_path = f.name
+            args.append(cfg_path)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=120)
+        out = (r.stdout or "").strip()
+    except Exception as e:
+        return {"status": "error", "real_browser": False, "error": str(e)}
+    finally:
+        if cfg_path:
+            try:
+                os.unlink(cfg_path)
+            except Exception:
+                pass
+    rec = None
+    for ln in out.split("\n"):
+        if ln.startswith("OBSERVE_RESULT "):
+            try:
+                rec = json.loads(ln[len("OBSERVE_RESULT "):])
+            except Exception:
+                pass
+    if rec is None:
+        return {"status": "error", "real_browser": False,
+                "error": "no OBSERVE_RESULT", "raw": out[-300:]}
+    rec["task_id"] = int(task_id)
+    rec["at"] = _now()
+    if out_path:
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(rec, f, ensure_ascii=False, indent=2)
+    return rec

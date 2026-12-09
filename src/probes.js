@@ -63,6 +63,8 @@ blocks[blocks.length - 1] += `
       missiles: (pick('missiles') || []).map(norm),
       items: (pick('items') || []).map(norm),
       score: gs.score, gameOver: gs.gameOver,
+      hp_player: (gs.playerHp !== undefined ? gs.playerHp : undefined),
+      hp_enemy: (gs.enemyHp !== undefined ? gs.enemyHp : undefined),
       kills: pick('kills'), shield: pick('shield'),
       shotLevel: pick('shotLevel'), speedVal: speedVal
     };
@@ -118,6 +120,8 @@ blocks[blocks.length - 1] += `
       if (s.shotLevel !== undefined) setNum('shotLevel', s.shotLevel);
       if (s.playerSpeed !== undefined) setNum('playerSpeed', s.playerSpeed);
       if (s.pointer && typeof pointer !== 'undefined' && pointer) { for (var k2 in s.pointer) pointer[k2] = s.pointer[k2]; }
+      if (s.playerHp !== undefined) { try { if (typeof playerHp !== 'undefined') playerHp = s.playerHp; } catch (e) {} }
+      if (s.enemyHp !== undefined) { try { if (typeof enemyHp !== 'undefined') enemyHp = s.enemyHp; } catch (e) {} }
     } catch (e) { global.__probeError = String(e && e.message || e); }
   }
 };`;
@@ -152,7 +156,7 @@ const MUTANT = process.env.PROBE_MUTANT || '';
 const ctxStub = new Proxy({}, { get: (t, k) => {
   if (k === 'drawImage') return (img, x, y, w, h) => { drawImageCalls++; drawRects.push({ x: x, y: y, w: w, h: h, style: 'image' }); if (img && img._src && String(img._src).indexOf('player.jpg') >= 0) playerImgDraws++; };
   if (k === 'fillRect') return (x, y, w, h) => { fillRectCalls++; drawRects.push({ x: x, y: y, w: w, h: h, style: (MUTANT === 'draw_bg' ? '#111' : curFill) }); };
-  if (k === 'fillText') return (text, x, y) => { drawTexts.push({ text: String(text), x: x, y: y }); };
+  if (k === 'fillText') return (text, x, y) => { if (MUTANT === 'ui_freeze') return; drawTexts.push({ text: String(text), x: x, y: y }); };
   if (k === 'strokeRect') return (x, y, w, h) => { drawStrokes.push({ x: x, y: y, w: w, h: h, style: curStroke }); };
   if (k === 'measureText') return () => ({ width: 10 });
   if (k === 'createLinearGradient' || k === 'createRadialGradient') return () => ({ addColorStop: () => {} });
@@ -182,6 +186,7 @@ try { for (const b of blocks) eval(b); } catch (e) {
 }
 if (!global.__probe) { console.log('PROBE_FAIL 0/' + probes.length + ' no probe api'); process.exit(0); }
 
+let _mutBase = null, _mutFrozen = null;
 function applyMutant() {
   if (!MUTANT) return;
   try {
@@ -190,6 +195,23 @@ function applyMutant() {
       global.__probe.setState({ items: st.items.map(o => ({ x: o.x, y: NaN, w: o.w, h: o.h, alive: true })) });
     } else if (MUTANT === 'no_spawn') {
       global.__probe.setState({ items: [] });
+    } else if (MUTANT === 'no_damage') {
+      // Phase 3: damage / win-lose negation. Baseline is captured at
+      // the first post-setup call; score / gameOver / kills / HP are
+      // restored after every step, so no hit can ever change them.
+      if (!_mutBase) _mutBase = { score: st.score, kills: st.kills, hp_player: st.hp_player, hp_enemy: st.hp_enemy };
+      const back = { score: _mutBase.score, gameOver: false };
+      if (_mutBase.kills !== undefined) back.kills = _mutBase.kills;
+      if (_mutBase.hp_player !== undefined) back.playerHp = _mutBase.hp_player;
+      if (_mutBase.hp_enemy !== undefined) back.enemyHp = _mutBase.hp_enemy;
+      global.__probe.setState(back);
+    } else if (MUTANT === 'freeze_enemies') {
+      // Phase 3: opponent update freeze. Enemy positions are pinned
+      // to where they were when first seen after the setup.
+      if (!_mutFrozen) _mutFrozen = (st.enemies || []).map(o => ({ x: o.x, y: o.y }));
+      if ((st.enemies || []).length && _mutFrozen.length) {
+        global.__probe.setState({ enemies: st.enemies.map((o, i) => ({ x: (_mutFrozen[i] || o).x, y: (_mutFrozen[i] || o).y, w: o.w, h: o.h, alive: o.alive, hp: o.hp })) });
+      }
     }
   } catch (e) {}
 }
@@ -204,12 +226,21 @@ function aliveCount(st) { return (st.enemies || []).filter(e => e && e.alive !==
 
 let passed = 0;
 function firePointer(type, x, y) {
+  if (MUTANT === 'no_input') return; // Phase 3: input handler disconnect
   const ev = { clientX: x, clientY: y, preventDefault: () => {}, touches: [] };
   (listeners[type] || []).slice().forEach(f => { try { f(ev); } catch (e) {} });
+}
+function fireKey(type, code) {
+  if (MUTANT === 'no_input') return; // Phase 3: input handler disconnect
+  const ev = { code: code, key: code, preventDefault: () => {} };
+  for (const lst of ['win:' + type, 'doc:' + type, type]) {
+    (listeners[lst] || []).slice().forEach(f => { try { f(ev); } catch (e) {} });
+  }
 }
 function applyActions(actions) {
   for (const a of (actions || [])) {
     if (a.type === 'pointerdown' || a.type === 'pointermove' || a.type === 'pointerup') firePointer(a.type, a.x, a.y);
+    else if (a.type === 'keydown' || a.type === 'keyup') fireKey(a.type, a.code);
   }
 }
 // Timed actions (2026-12-08): an action may carry `at_frame: N`; it is
@@ -220,7 +251,10 @@ function stepTimed(frames, actions) {
   const timed = (actions || []).filter(a => a && a.at_frame !== undefined);
   if (!timed.length) { step(frames); return; }
   for (let i = 0; i < frames; i++) {
-    for (const a of timed) if (a.at_frame === i) firePointer(a.type, a.x, a.y);
+    for (const a of timed) if (a.at_frame === i) {
+      if (a.type === 'keydown' || a.type === 'keyup') fireKey(a.type, a.code);
+      else firePointer(a.type, a.x, a.y);
+    }
     step(1);
   }
 }
@@ -243,8 +277,17 @@ function snapshot() {
   const shieldFrame = !!(pl && drawStrokes.some(r =>
     isFinite(r.x) && isFinite(r.y) && isFinite(r.w) && isFinite(r.h) &&
     r.x < pl.x + (pl.w || 0) && r.x + r.w > pl.x && r.y < pl.y + (pl.h || 0) && r.y + r.h > pl.y));
+  let drawArea = 0; for (const r of drawRects) drawArea += Math.abs((r.w || 0) * (r.h || 0));
+  let barW = null;
+  for (const r of drawRects) {
+    if (isFinite(r.w) && isFinite(r.h) && r.h >= 6 && r.h <= 30 && r.w >= 30) barW = (barW === null ? r.w : Math.max(barW, r.w));
+  }
   return { score: st.score, gameOver: st.gameOver, enemies_alive: aliveCount(st),
+           hp_player: (st.hp_player !== undefined ? st.hp_player : null),
+           hp_enemy: (st.hp_enemy !== undefined ? st.hp_enemy : null),
            fill_texts: [...new Set(drawTexts.map(t => t.text))],
+           draw_sig: drawRects.length + ':' + drawArea + ':' + drawTexts.length,
+           bar_w: barW,
            shield_frame: shieldFrame,
            items_list: st.items || [], bullets_list: st.bullets || [],
            missiles_list: st.missiles || [], enemies_list: st.enemies || [],
@@ -297,6 +340,34 @@ function checkExpect(ex, actual, before) {
   if (ex.missiles_valid !== undefined && actual.missiles_valid !== ex.missiles_valid) ok = false;
   if (ex.enemies_valid !== undefined && actual.enemies_valid !== ex.enemies_valid) ok = false;
   if (ex.shield !== undefined && actual.shield !== ex.shield) ok = false;
+  // Phase 2 ledger expectations: judged against the before snapshot.
+  if (ex.enemy_hp_lt_before !== undefined && ex.enemy_hp_lt_before) {
+    if (!(before && before.hp_enemy !== null && actual.hp_enemy !== null && actual.hp_enemy < before.hp_enemy)) ok = false;
+  }
+  if (ex.player_hp_lt_before !== undefined && ex.player_hp_lt_before) {
+    if (!(before && before.hp_player !== null && actual.hp_player !== null && actual.hp_player < before.hp_player)) ok = false;
+  }
+  if (ex.player_hp_eq_before !== undefined && ex.player_hp_eq_before) {
+    if (!(before && before.hp_player !== null && actual.hp_player !== null && actual.hp_player === before.hp_player)) ok = false;
+  }
+  if (ex.text_changed !== undefined && ex.text_changed) {
+    if (!before || JSON.stringify(before.fill_texts || []) === JSON.stringify(actual.fill_texts || [])) ok = false;
+  }
+  if (ex.draw_changed !== undefined && ex.draw_changed) {
+    if (!before || (before.draw_sig === actual.draw_sig && JSON.stringify(before.fill_texts || []) === JSON.stringify(actual.fill_texts || []))) ok = false;
+  }
+  if (ex.bar_w_lt_before !== undefined && ex.bar_w_lt_before) {
+    if (!(before && before.bar_w !== null && actual.bar_w !== null && actual.bar_w < before.bar_w)) ok = false;
+  }
+  if (ex.state_changed !== undefined && ex.state_changed) {
+    if (!before) ok = false;
+    else {
+      const fields = ['score', 'gameOver', 'enemies_alive', 'enemies_count', 'bullets_count', 'missiles_count', 'items_count', 'kills', 'shield', 'shotLevel', 'speedVal', 'player_x', 'player_y', 'hp_player', 'hp_enemy', 'boss_hp', 'draw_sig'];
+      let changed = fields.some(f => before[f] !== actual[f]);
+      if (JSON.stringify(before.fill_texts || []) !== JSON.stringify(actual.fill_texts || [])) changed = true;
+      if (!changed) ok = false;
+    }
+  }
   if (ex.effect_one_of !== undefined && ex.effect_one_of) {
     if (!before) ok = false;
     else {

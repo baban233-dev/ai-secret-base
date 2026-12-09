@@ -43,6 +43,28 @@ def extract_function_spans(code):
             j += 1
         if j < len(code):
             out[m.group(1)] = (m.start(), j + 1)
+    # __gameState only (2026-12-09, task 105/P8): the assignment form
+    # window.__gameState = function(){...} is mandatory under P8, so
+    # recognise that one block as a function span too; otherwise a
+    # REPLACE of __gameState would look like a removal plus outside
+    # text change to the diff gate. No other assignment form is
+    # recognised.
+    for m in re.finditer(r"(?:window\s*\.\s*)?__gameState\s*=\s*function\s*\([^)]*\)\s*\{", code):
+        i = m.end() - 1
+        depth, j = 0, i
+        while j < len(code):
+            if code[j] == "{":
+                depth += 1
+            elif code[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j < len(code):
+            end = j + 1
+            if end < len(code) and code[end] == ";":
+                end += 1
+            out["__gameState"] = (m.start(), end)
     return out
 
 
