@@ -43,6 +43,11 @@ Checks (conservative, to avoid false positives on working games):
                         the failure text states that form explicitly
                         (with the declared field names) so the repair
                         loop can converge on it.
+  P9 interface_mismatch : code does not conform to the frozen name
+                        table (interface.json): off-table top-level
+                        function definitions, or calls whose argument
+                        count differs from the table. Only applies to
+                        tasks that have an interface.json.
 Each failure is a dict: {pattern_id, rule_id, expected, actual, function}
 Failures are also accumulated into bug_patterns.json by record_failures().
 """
@@ -100,6 +105,13 @@ DEFAULT_PATTERNS = [
                     "__gameState exposure and HUD/display reads do not "
                     "count): the effect is not connected to the game "
                     "(task65: shotLevel/playerSpeed)"},
+    {"pattern_id": "P9", "name": "interface_mismatch",
+     "description": "code does not conform to the frozen name table "
+                    "(interface.json): a top-level function that is not "
+                    "in the table is defined, or an interface function "
+                    "is called with a different argument count than "
+                    "the table declares. Only applies to tasks that "
+                    "have an interface.json (2026-12-10 unit-test design)"},
 ]
 
 # --- P6: function size limit (2026-12-08, user-approved policy) ---
@@ -585,6 +597,13 @@ def static_check(code, record=False, task_id=None):
                               % ", ".join(_missing),
                     "function": "__gameState"})
 
+    # --- P9: interface (name table) cross-check (2026-12-10) ---
+    if task_id is not None:
+        try:
+            failures.extend(_p9_interface_check(js, task_id))
+        except Exception:
+            pass
+
     # --- P2: undeclared names (conservative token scan) ---
     declared, _ = _declared_names(js)
     allowed = declared | SHELL_GLOBALS | BUILTINS | KEYWORDS
@@ -611,6 +630,91 @@ def static_check(code, record=False, task_id=None):
             record_failures(failures, task_id=task_id)
         except Exception:
             pass
+    return failures
+
+
+def _p9_interface_check(js, task_id):
+    """P9: conformance to the frozen name table (interface.json).
+
+    Two deterministic checks, only for tasks that have an
+    interface.json (tasks predating the unit-test design — 59/65 —
+    have none and are untouched):
+      1. a top-level function defined in the code but absent from
+         the table (the table is the single source of truth for
+         names; off-table helpers are how name drift starts);
+      2. a call to a table function with an argument count that
+         differs from the table's declared count. The shell entry
+         points init/update/draw are exempt from the arity check
+         (their calling convention belongs to the shell and varies),
+         and call sites using spread (...) are skipped.
+    `js` must be noise-stripped."""
+    failures = []
+    ipath = os.path.join(BASE_DIR, "artifacts",
+                         "task-%d" % task_id, "interface.json")
+    if not os.path.exists(ipath):
+        return failures
+    try:
+        with open(ipath, encoding="utf-8") as f:
+            iface = json.load(f)
+    except Exception:
+        return failures
+    table = {}
+    for fn in iface.get("functions") or []:
+        if isinstance(fn, dict) and fn.get("name"):
+            table[fn["name"]] = len(fn.get("args") or [])
+    if not table:
+        return failures
+    spans = extract_function_spans(js)
+    extra = [n for n in spans
+             if n not in table and n not in SHELL_FUNCTION_NAMES]
+    for n in sorted(extra)[:5]:
+        failures.append({
+            "pattern_id": "P9", "rule_id": None,
+            "expected": "定義する関数は名前表（interface.json）に登録された"
+                        "ものだけにすること。表に無い関数が必要なら、まず"
+                        "名前表へ追加してから使うこと",
+            "actual": "名前表に無い関数が定義されている: %s" % n,
+            "function": n})
+    _ARITY_EXEMPT = {"init", "update", "draw", "__gameState"}
+    checked = 0
+    for name, want in sorted(table.items()):
+        if name in _ARITY_EXEMPT or checked >= 5:
+            continue
+        for m in re.finditer(r"(?<![\w$.])" + re.escape(name) + r"\s*\(", js):
+            # skip the definition site itself
+            head = js[max(0, m.start() - 9):m.start()]
+            if head.endswith("function "):
+                continue
+            i = m.end()
+            depth, commas, has_arg, spread = 0, 0, False, False
+            while i < len(js):
+                c = js[i]
+                if c in "([{":
+                    depth += 1
+                elif c in ")]}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif c == "," and depth == 0:
+                    commas += 1
+                if js.startswith("...", i):
+                    spread = True
+                if not c.isspace():
+                    has_arg = True
+                i += 1
+            if spread:
+                continue
+            argc = commas + 1 if has_arg else 0
+            if argc != want:
+                failures.append({
+                    "pattern_id": "P9", "rule_id": None,
+                    "expected": "%s は名前表の宣言どおり %d 引数で呼ぶこと"
+                                % (name, want),
+                    "actual": "%s が %d 引数で呼ばれている: %s"
+                              % (name, argc, js[m.start():i + 1][:80]),
+                    "function": _function_of(js, m.start())})
+                checked += 1
+                break
     return failures
 
 

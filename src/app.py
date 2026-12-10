@@ -28,6 +28,11 @@ try:
 except Exception as _ac_e:
     ac = None
     print("asset_check import failed: %r" % _ac_e, flush=True)
+try:
+    import unit_stage as us
+except Exception as _us_e:  # unit-test stage must never break the whole app
+    us = None
+    print("unit_stage import failed: %r" % _us_e, flush=True)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "secret_base.db")
@@ -1204,15 +1209,19 @@ def _is_small_func(name, role):
 
 
 def _gen_single_function(task, builder, rotation, system, name, args, role,
-                         decls, sig_list):
-    """関数1個を個別生成する（最大2試行）。成功したら本体、失敗したら
-    None。プロンプトと受理条件は従来の関数単位生成と同一。"""
+                         decls, sig_list, feedback=""):
+    """関数1個を個別生成する（最大2試行）。戻り値は (本体, エラー)。
+    成功したら (本体, None)、失敗したら (None, エラー文字列)。
+    プロンプトと受理条件は従来の関数単位生成と同一。feedback が
+    あれば単体テスト等の差し戻し文として末尾に付ける。"""
     task_id = task["id"]
     ut = (
         "次の関数のコードだけを出力してください（この関数以外は書かない。前置き・説明・コードフェンス禁止）。\n"
         "関数：%s(%s) — %s\n40行以内・1,700字以内（上限1,900字。超えると静的チェックP6で不合格になり、分割して作り直しになる）、コメントなし。宣言部にある名前だけを使い、新しい名前を発明しないこと。\n\n"
         "宣言部：\n%s\n\n関数一覧：\n%s\n\n依頼：%s" % (name, args, role, decls, sig_list, task["title"])
     )
+    if feedback:
+        ut += "\n\n【差し戻し】\n" + feedback
     if name == "__gameState":
         ut += ("\n【__gameState の書き方（必須）】この関数だけは宣言形ではなく、"
                "window.__gameState = function(){ return { ... }; }; の代入形で書くこと"
@@ -1229,12 +1238,12 @@ def _gen_single_function(task, builder, rotation, system, name, args, role,
                               demote=GAME_LAST_RESORT_ENGINES)
         if not text:
             print("per-function: %s gen failed: %r" % (name, ferr), flush=True)
-            return None
+            return None, ferr
         body = _accept_func_body(name, text)
         if body is not None:
-            return body
+            return body, None
         print("per-function: %s syntax/extraction failed (try %d): %r" % (name, _try, text[:200]), flush=True)
-    return None
+    return None, "SYNTAX_OR_EXTRACTION_FAILED"
 
 
 def _gen_func_batch(task, builder, rotation, system, batch, decls, sig_list):
@@ -1309,6 +1318,11 @@ def _gen_game_by_functions(task, builder, rotation, system):
         return "", ""
     funcs = funcs[:12]
     sig_list = "\n".join("%s(%s): %s" % f for f in funcs)
+    if us is not None:
+        # 単体テスト方式（2026-12-10、設計書 function-unit-test-design.md）:
+        # 名前表を凍結し、関数ごとに契約テストを通してから組み立てる。
+        return _gen_game_by_functions_unit(task, builder, rotation, system,
+                                           decls, funcs, sig_list)
     bodies = {}
     # 大きくなりやすい中核関数は従来通り個別生成し、小さい関数だけ
     # まとめ生成する（呼び出し回数削減、2026-12-09）。まとめ生成で
@@ -1317,8 +1331,8 @@ def _gen_game_by_functions(task, builder, rotation, system):
     _small = [f for f in funcs if _is_small_func(f[0], f[2])]
     _big = [f for f in funcs if not _is_small_func(f[0], f[2])]
     for name, args, role in _big:
-        body = _gen_single_function(task, builder, rotation, system,
-                                    name, args, role, decls, sig_list)
+        body, _err = _gen_single_function(task, builder, rotation, system,
+                                          name, args, role, decls, sig_list)
         if body is None:
             return "", ""
         bodies[name] = body
@@ -1332,13 +1346,287 @@ def _gen_game_by_functions(task, builder, rotation, system):
             if name in _got:
                 bodies[name] = _got[name]
                 continue
-            body = _gen_single_function(task, builder, rotation, system,
-                                        name, args, role, decls, sig_list)
+            body, _err = _gen_single_function(task, builder, rotation, system,
+                                              name, args, role, decls, sig_list)
             if body is None:
                 return "", ""
             bodies[name] = body
     js = decls + "\n" + "\n".join(bodies[f[0]] for f in funcs)
     return js, "関数単位"
+
+
+def _engine_of_label(task_id, label):
+    """executions から、成功した生成ラベルに対応するエンジン名を引く
+    （成功時は content 列にラベルが残る）。無ければ None。"""
+    try:
+        rows = db_query(
+            "SELECT engine_id FROM executions WHERE task_id=? AND content=? "
+            "ORDER BY id DESC LIMIT 1", (task_id, label))
+        if rows:
+            return rows[0]["engine_id"]
+    except Exception:
+        pass
+    return None
+
+
+def _write_unit_results(task_id, records):
+    """単体テスト方式の記録（設計書9節：誰が作った関数が何回で
+    単体テストを通ったか）を unit_results.json へマージ保存する。"""
+    import json as _json
+    try:
+        d = _artifact_dir(task_id)
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "unit_results.json")
+        data = {}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                data = _json.load(f)
+        for name, meta in (records or {}).items():
+            data[name] = dict(meta or {})
+        with open(path, "w", encoding="utf-8") as f:
+            _json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as _e:
+        print("unit results write failed: %r" % _e, flush=True)
+
+
+def _gen_function_unit(task, builder, base_rotation, system, name, args,
+                       role, decls, sig_list, contracts_by_func, interface):
+    """関数1個を、難易度で割り振ったエンジンで生成し、その関数の
+    契約テスト（単体テスト）を通す（設計書3・4・9節）。
+    戻り値 (body, status, meta)。status:
+      ok     … 生成でき、契約があれば単体テスト合格
+      parked … 担当エンジン不在／枠切れで今は作れない（設計書9節の
+               パーク。タスク全体は止めず、翌日に持ち越す）
+      failed … エンジンはあるのに生成／単体テストを通せなかった
+    作り直しは最大2回（プールごと）。高難易度で担当プールが無い／
+    尽きた場合は、格下プール（workers-ai）で最大2回まで試し、
+    それでもダメならパークする。"""
+    task_id = task["id"]
+    fn = None
+    if interface:
+        for f in interface.get("functions") or []:
+            if f["name"] == name:
+                fn = f
+                break
+    diff = (fn or {}).get("difficulty") or us.assign_difficulty(name, role)
+    contracts = (contracts_by_func or {}).get(name) or []
+    pools = []
+    cand = [e for e in us.engine_candidates(diff) if e in base_rotation]
+    if cand:
+        pools.append(cand)
+    if diff == "high":
+        lower = [e for e in us.LOWER_TRIAL_ENGINES
+                 if e in base_rotation and e not in cand]
+        if lower:
+            pools.append(lower)
+    if not pools:
+        return None, "parked", {"difficulty": diff, "attempts": 0,
+                                "engine": None, "unit": "not_run",
+                                "reason": "担当エンジン不在"}
+    attempts = 0
+    feedback = ""
+    last_err = None
+    unit_fails = []
+    for pool in pools:
+        for _try in range(2):
+            body, err = _gen_single_function(
+                task, builder, list(pool), system, name, args, role,
+                decls, sig_list, feedback=feedback)
+            attempts += 1
+            if body is None:
+                last_err = err
+                if err in QUOTA_ERRORS:
+                    break  # このプールは尽きた。次のプール／パークへ
+                continue
+            if contracts:
+                ur = (us.run_unit_tests(task_id, interface, contracts,
+                                        {name: body}).get(name) or {})
+                if not ur.get("ok"):
+                    unit_fails = ur.get("failures") or []
+                    feedback = ("前回の生成はその関数の単体テスト（契約）で"
+                                "不合格でした。契約を満たすよう、その関数だけを"
+                                "作り直してください：\n"
+                                + "\n".join(unit_fails[:4]))
+                    last_err = "UNIT_TEST_FAILED"
+                    continue
+            return body, "ok", {
+                "difficulty": diff, "attempts": attempts,
+                "engine": _engine_of_label(task_id, "game-func-" + name) or pool[0],
+                "unit": "passed" if contracts else "no_contract"}
+    if last_err in QUOTA_ERRORS:
+        return None, "parked", {"difficulty": diff, "attempts": attempts,
+                                "engine": None, "unit": "not_run",
+                                "reason": "担当エンジンの枠切れ (%s)" % last_err}
+    return None, "failed", {"difficulty": diff, "attempts": attempts,
+                            "engine": None,
+                            "unit": "failed" if unit_fails else "not_run",
+                            "reason": str(last_err),
+                            "unit_failures": unit_fails[:4]}
+
+
+def _gen_game_by_functions_unit(task, builder, rotation, system, decls,
+                                funcs, sig_list):
+    """単体テスト方式の関数単位生成（2026-12-10、設計書
+    function-unit-test-design.md 1〜5・9節）。
+    マニフェストを名前表（interface.json）に格上げして凍結し、
+    契約（contracts.json）を生成前に作り、関数ごとに
+    「生成→単体テスト」を通してから組み立てる。
+    戻り値 (js, mode): 成功 ("...", "関数単位（単体テスト方式）") /
+    ハード失敗 ("", "")（呼び出し側が従来方式へ倒す） /
+    パーク ("", "parked")（合格済み関数は unit_bodies.json に保存済み）。"""
+    import json as _json
+    import re as _re
+    task_id = task["id"]
+    d = _artifact_dir(task_id)
+    ledger = None
+    _rp = os.path.join(d, "requirements.json")
+    if os.path.exists(_rp):
+        try:
+            with open(_rp, encoding="utf-8") as f:
+                ledger = _json.load(f)
+        except Exception:
+            ledger = None
+    probes_list = None
+    _pp = os.path.join(d, "probes.json")
+    if os.path.exists(_pp):
+        try:
+            with open(_pp, encoding="utf-8") as f:
+                probes_list = (_json.load(f) or {}).get("probes")
+        except Exception:
+            probes_list = None
+    interface = us.build_interface(task_id, decls, funcs, ledger=ledger,
+                                   probes=probes_list)
+    try:
+        us.save_interface(task_id, interface)
+    except Exception as _e:
+        print("interface save failed: %r" % _e, flush=True)
+    contracts = us.build_contracts(interface, probes=probes_list)
+    try:
+        us.save_contracts(task_id, contracts)
+    except Exception as _e:
+        print("contracts save failed: %r" % _e, flush=True)
+    contracts_by_func = {}
+    for c in contracts:
+        contracts_by_func.setdefault(c["function"], []).append(c)
+    # 生成プロンプトへ名前表を同梱する（設計書2節）。宣言部＋関数一覧は
+    # 従来どおり各プロンプトに入るが、状態・定数・状態公開キーと
+    # 難易度・担当ルールまで含む正本は名前表なので、要約を system に足す。
+    try:
+        _tbl = ["【名前表（interface.json に凍結済み。これが唯一の正本）】",
+                "関数: " + " / ".join(
+                    "%s(%s)" % (f["name"], f.get("args_raw") or "")
+                    for f in interface["functions"]),
+                "状態: " + ", ".join(e["name"] for e in interface["state"]),
+                "定数: " + ", ".join(e["name"] for e in interface["constants"]),
+                "__gameState の返却キー: " + ", ".join(interface["gamestate_keys"]),
+                "名前表に無い名前（関数・変数・定数）は絶対に使わないこと。"]
+        system = system + "\n" + "\n".join(_tbl)
+    except Exception:
+        pass
+    bodies, parked, hard_fail, records = {}, [], [], {}
+    _small = [f for f in funcs if _is_small_func(f[0], f[2])]
+    _big = [f for f in funcs if not _is_small_func(f[0], f[2])]
+    # 小さい関数は先にまとめ生成し（呼び出し削減）、単体テストで
+    # 落ちたものだけ個別生成にフォールバックする。
+    batch_bodies = {}
+    for _i in range(0, len(_small), _FUNC_BATCH_MAX):
+        _batch = _small[_i:_i + _FUNC_BATCH_MAX]
+        if len(_batch) >= 2:
+            batch_bodies.update(_gen_func_batch(
+                task, builder, rotation, system, _batch, decls, sig_list))
+
+    def _accept(name, body, status, meta):
+        records[name] = meta
+        if status == "ok":
+            bodies[name] = body
+        elif status == "parked":
+            parked.append(name)
+        else:
+            hard_fail.append(name)
+
+    for name, args, role in _big:
+        body, status, meta = _gen_function_unit(
+            task, builder, rotation, system, name, args, role, decls,
+            sig_list, contracts_by_func, interface)
+        _accept(name, body, status, meta)
+    for name, args, role in _small:
+        body = batch_bodies.get(name)
+        if body is not None:
+            cs = contracts_by_func.get(name) or []
+            if cs:
+                ur = (us.run_unit_tests(task_id, interface, cs,
+                                        {name: body}).get(name) or {})
+                if not ur.get("ok"):
+                    body = None  # 個別生成で作り直す
+                else:
+                    _beng = None
+                    try:
+                        _rows = db_query(
+                            "SELECT engine_id FROM executions WHERE task_id=? "
+                            "AND content LIKE 'game-func-batch-%' "
+                            "AND content LIKE ? ORDER BY id DESC LIMIT 1",
+                            (task_id, "%" + name + "%"))
+                        if _rows:
+                            _beng = _rows[0]["engine_id"]
+                    except Exception:
+                        pass
+                    records[name] = {
+                        "difficulty": us.assign_difficulty(name, role),
+                        "attempts": 1, "unit": "passed", "engine": _beng}
+                    bodies[name] = body
+                    continue
+            else:
+                records[name] = {"difficulty": us.assign_difficulty(name, role),
+                                 "attempts": 1, "unit": "no_contract",
+                                 "engine": None}
+                bodies[name] = body
+                continue
+        if body is None:
+            body, status, meta = _gen_function_unit(
+                task, builder, rotation, system, name, args, role, decls,
+                sig_list, contracts_by_func, interface)
+            _accept(name, body, status, meta)
+    _write_unit_results(task_id, records)
+    if hard_fail:
+        print("unit-stage: hard failures: %r" % hard_fail, flush=True)
+        return "", ""
+    if parked:
+        try:
+            with open(os.path.join(d, "unit_bodies.json"), "w", encoding="utf-8") as f:
+                _json.dump({"decls": decls, "bodies": bodies,
+                            "parked": parked}, f, ensure_ascii=False, indent=2)
+            with open(os.path.join(d, "parked.json"), "w", encoding="utf-8") as f:
+                _json.dump({"functions": parked, "at": now_iso()},
+                           f, ensure_ascii=False, indent=2)
+        except Exception as _e:
+            print("parked save failed: %r" % _e, flush=True)
+        return "", "parked"
+    js = decls + "\n" + "\n".join(bodies[f[0]] for f in funcs)
+    # 読み書きする関数の対応は、本文が揃った後に interface_full.json
+    # へ補足として記録する（凍結した名前表 itself は書き換えない）。
+    try:
+        import copy as _copy
+        full = _copy.deepcopy(interface)
+        for entry in full.get("state") or []:
+            nm = entry["name"]
+            pat = _re.compile(r"(?<![\w$.])" + _re.escape(nm) + r"(?![\w$])")
+            readers, writers = [], []
+            for fn_name, body in bodies.items():
+                for m in pat.finditer(body):
+                    tail = body[m.end():m.end() + 24].lstrip()
+                    head = body[max(0, m.start() - 24):m.start()].rstrip()
+                    is_write = (tail.startswith(("++", "--", "+=", "-=", "*=", "/="))
+                                or head.endswith(("++", "--"))
+                                or (tail.startswith("=") and not tail.startswith(("==", "=>"))))
+                    (writers if is_write else readers).append(fn_name)
+                    break
+            entry["readers"] = sorted(set(readers))
+            entry["writers"] = sorted(set(writers))
+        with open(os.path.join(d, "interface_full.json"), "w", encoding="utf-8") as f:
+            _json.dump(full, f, ensure_ascii=False, indent=2)
+    except Exception as _e:
+        print("interface_full write failed: %r" % _e, flush=True)
+    return js, "関数単位（単体テスト方式）"
 
 
 def _ledger_ai_extract(task_id, raw_text):
@@ -1473,6 +1761,25 @@ def run_game_task(task, resume=False, attempt=1):
     gen_mode = ""
     if not complete and not resume:
         js_pf, gen_mode = _gen_game_by_functions(task, builder, rotation, system)
+        if gen_mode == "parked":
+            # 設計書9節のパーク: 担当エンジン不在で作れない関数だけを
+            # 未完として置き、タスクは failed にせず waiting で終える。
+            # 単体テスト合格済みの関数は unit_bodies.json に保存済みで、
+            # 翌日以降 resume_from でパーク分だけを続けられる。
+            _parked_names = []
+            try:
+                import json as _json_p
+                _pp = os.path.join(_artifact_dir(task_id), "parked.json")
+                if os.path.exists(_pp):
+                    with open(_pp, encoding="utf-8") as _pf:
+                        _parked_names = (_json_p.load(_pf) or {}).get("functions") or []
+            except Exception:
+                pass
+            db_exec("UPDATE tasks SET status='waiting', result=?, updated_at=? WHERE id=?",
+                    ("一部の関数（%s）が担当エンジン不在のため未完のまま置いてあります（パーク）。単体テスト合格済みの関数は保存済みです。枠が回復したら再開（resume_from=%d）でパーク分だけを続けて作れます。"
+                     % (", ".join(_parked_names) or "不明", task_id),
+                     now_iso(), task_id))
+            return
         if js_pf:
             js = js_pf
             complete = True
@@ -2200,6 +2507,176 @@ def _seed_resume_base(task, src_id):
     return seed_id, info
 
 
+def _resume_unit_repair(task, src_id, seed_id, probe_results):
+    """単体テスト方式の再開修理（2026-12-10、設計書7節のパイロット経路）。
+
+    土台コードから名前表を逆起こしし（既にあれば再利用）、契約を作り、
+    不合格ルールの担当関数だけを対象に「単体テスト→落ちたらその関数
+    だけ作り直し」を行う。全体パッチより前にここで直せるものは直し、
+    残りは従来のパッチループに委ねる。
+    戻り値 (note, parked_names)。parked_names が非空なら、担当エンジン
+    不在で今日は続けられない関数がある（呼び出し側が waiting にする）。"""
+    if us is None or gp is None:
+        return "", []
+    import json as _json
+    import shutil as _shutil
+    task_id = task["id"]
+    seed_dir = _artifact_dir(seed_id)
+    own_dir = _artifact_dir(task_id)
+    seed_index = os.path.join(seed_dir, "index.html")
+    with open(seed_index, encoding="utf-8") as f:
+        seed_html = f.read()
+    seed_js = None
+    try:
+        _shell = _load_shell()
+        _pre, _post = _shell.split("/*__GAME_CODE__*/")
+        if seed_html.startswith(_pre) and seed_html.endswith(_post):
+            seed_js = seed_html[len(_pre):len(seed_html) - len(_post)]
+    except Exception:
+        seed_js = None
+    if seed_js is None:
+        _kind, _payload, _label = _resume_base_code(src_id)
+        if _kind == "js":
+            seed_js = _payload
+    if seed_js is None:
+        return "", []
+    ledger = None
+    _rp = os.path.join(seed_dir, "requirements.json")
+    if os.path.exists(_rp):
+        try:
+            with open(_rp, encoding="utf-8") as f:
+                ledger = _json.load(f)
+        except Exception:
+            ledger = None
+    probes_list = None
+    _pp = os.path.join(seed_dir, "probes.json")
+    if os.path.exists(_pp):
+        try:
+            with open(_pp, encoding="utf-8") as f:
+                probes_list = (_json.load(f) or {}).get("probes")
+        except Exception:
+            probes_list = None
+    interface = us.load_interface(seed_id) or us.load_interface(src_id)
+    if interface is None:
+        interface = us.build_interface_from_code(
+            seed_id, seed_js, ledger=ledger, probes=probes_list)
+        try:
+            us.save_interface(seed_id, interface)
+        except Exception:
+            pass
+    contracts = us.load_contracts(seed_id)
+    if contracts is None:
+        contracts = us.build_contracts(interface, probes=probes_list)
+        try:
+            us.save_contracts(seed_id, contracts)
+        except Exception:
+            pass
+    for _nm in ("interface.json", "interface.sha256",
+                "contracts.json", "contracts.sha256"):
+        _sp = os.path.join(seed_dir, _nm)
+        if os.path.exists(_sp):
+            try:
+                _shutil.copyfile(_sp, os.path.join(own_dir, _nm))
+            except Exception:
+                pass
+    contracts_by_func = {}
+    for c in contracts or []:
+        contracts_by_func.setdefault(c["function"], []).append(c)
+    failing_rules = [r.get("rule_id") for r in (probe_results or [])
+                     if isinstance(r, dict) and not r.get("ok")]
+    targets = []
+    for f in interface.get("functions") or []:
+        if any(rid in (f.get("rules") or []) for rid in failing_rules):
+            targets.append(f["name"])
+    _src_parked = os.path.join(_artifact_dir(src_id), "parked.json")
+    if os.path.exists(_src_parked):
+        try:
+            with open(_src_parked, encoding="utf-8") as f:
+                for n in (_json.load(f) or {}).get("functions") or []:
+                    if n not in targets:
+                        targets.append(n)
+        except Exception:
+            pass
+    if not targets:
+        return "", []
+    builder = dict(EMP_BY_ID["kai"])
+    builder["engine"] = pick_engine("groq")
+    rotation = [builder["engine"]]
+    try:
+        _c, _u = pa.get_usage()
+        _eng = (_u or {}).get("engines") or {}
+        for _e in ("groq", "gemini", "openrouter", "workers-ai"):
+            _info = _eng.get(_e) or {}
+            if _e not in rotation and _info.get("enabled") and _info.get("status") == "available":
+                rotation.append(_e)
+    except Exception:
+        pass
+    system = builder["persona"] + "\n" + GAME_CONTRACT
+    decls = us.decls_text(interface)
+    sig_list = "\n".join(
+        "%s(%s): %s" % (f["name"], f.get("args_raw") or "", f.get("role") or "")
+        for f in interface.get("functions") or [])
+    ext = _extract_functions(seed_js)
+    records, repaired, parked, notes = {}, [], [], []
+    replacements = []
+    for name in targets:
+        fn = next((f for f in interface["functions"] if f["name"] == name), {})
+        cs = contracts_by_func.get(name) or []
+        cur = None
+        if name in ext:
+            _a, _b = ext[name]
+            cur = seed_js[_a:_b]
+        if cur is not None and cs:
+            ur = (us.run_unit_tests(seed_id, interface, cs,
+                                    {name: cur}).get(name) or {})
+            if ur.get("ok"):
+                records[name] = {"difficulty": fn.get("difficulty"),
+                                 "unit": "passed", "action": "kept"}
+                continue
+        if cur is not None and not cs:
+            records[name] = {"difficulty": fn.get("difficulty"),
+                             "unit": "no_contract", "action": "kept"}
+            continue
+        body, status, meta = _gen_function_unit(
+            task, builder, rotation, system, name,
+            ", ".join(fn.get("args") or []), fn.get("role") or "",
+            decls, sig_list, contracts_by_func, interface)
+        meta = dict(meta or {})
+        meta["action"] = "regenerated" if status == "ok" else status
+        records[name] = meta
+        if status == "parked":
+            parked.append(name)
+            continue
+        if status != "ok" or body is None:
+            notes.append("%s は単体テストを通せなかった" % name)
+            continue
+        if name in ext:
+            _a, _b = ext[name]
+            replacements.append((_a, _b, body))
+        else:
+            replacements.append((len(seed_js), len(seed_js), body))
+        repaired.append(name)
+    if replacements:
+        new_js = seed_js
+        for _a, _b, body in sorted(replacements, key=lambda r: -r[0]):
+            new_js = new_js[:_a] + body + new_js[_b:]
+        try:
+            assembled = _load_shell().replace("/*__GAME_CODE__*/", new_js)
+        except Exception:
+            return "", parked
+        with open(seed_index, "w", encoding="utf-8") as f:
+            f.write(assembled)
+        with open(os.path.join(seed_dir, "partial.txt"), "w", encoding="utf-8") as f:
+            f.write(assembled)
+    _write_unit_results(task_id, records)
+    note = ""
+    if repaired:
+        note = "単体テスト方式で %s を作り直しました。" % ", ".join(repaired)
+    if notes:
+        note += "（%s）" % "／".join(notes)
+    return note, parked
+
+
 def run_resume_task(task):
     """Resume a game from the best surviving code of an earlier task.
     Reuses the source task's frozen spec/probes (no spec AI calls) and
@@ -2247,6 +2724,46 @@ def run_resume_task(task):
     best_passed = counts[1] if counts else -1
     no_improve = 0
     rounds = 0
+    # 単体テスト方式の修理（設計書7節）: 全体パッチの前に、不合格
+    # ルールの担当関数だけを単体テストで切り分け、落ちている関数
+    # だけを作り直す。担当エンジン不在で作れない関数が残ったら、
+    # failed にせず waiting で終えて翌日に持ち越す（設計書9節）。
+    _unit_note, _unit_parked = "", []
+    try:
+        _unit_note, _unit_parked = _resume_unit_repair(
+            task, src_id, seed_id, results)
+    except Exception as _e:
+        print("resume unit repair failed: %r" % _e, flush=True)
+    if _unit_parked:
+        with open(seed_index, encoding="utf-8") as f:
+            _final_html = f.read()
+        _art_path = os.path.join(own_dir, "index.html")
+        with open(_art_path, "w", encoding="utf-8") as f:
+            f.write(_final_html)
+        try:
+            with open(os.path.join(own_dir, "resume.json"), "w", encoding="utf-8") as f:
+                _json.dump({"source_task": src_id, "seed_task": seed_id,
+                            "base": info, "rounds": 0, "history": history,
+                            "parked": _unit_parked},
+                           f, ensure_ascii=False, indent=2)
+            with open(os.path.join(own_dir, "parked.json"), "w", encoding="utf-8") as f:
+                _json.dump({"functions": _unit_parked, "at": now_iso()},
+                           f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        db_exec("UPDATE tasks SET status='waiting', result=?, artifact_path=?, updated_at=? WHERE id=?",
+                ("タスク#%d から再開し、単体テスト方式で修理を試みましたが、関数（%s）が担当エンジン不在のため未完のまま置いてあります（パーク）。%s枠が回復したら再開（resume_from=%d）でパーク分だけを続けて作れます。\n開く（現状）：/artifacts/%d/"
+                 % (src_id, ", ".join(_unit_parked),
+                    (_unit_note + "\n") if _unit_note else "", task_id, task_id),
+                 _art_path, now_iso(), task_id))
+        return
+    if _unit_note:
+        ok, detail, results = _evaluate()
+        counts = _probe_counts(seed_id, seed_index)
+        history.append({"round": 0, "detail": "単体修理後: " + detail,
+                        "counts": counts, "unit_note": _unit_note})
+        if counts and counts[1] > best_passed:
+            best_passed = counts[1]
     while ok is not True and rounds < RESUME_MAX_PATCH_ROUNDS:
         fail_lines = (gp.format_probe_failures(results)
                       if gp is not None else [detail])

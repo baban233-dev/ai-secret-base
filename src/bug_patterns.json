@@ -11,15 +11,15 @@
       "pattern_id": "P2",
       "name": "undeclared_name",
       "description": "name used without any declaration (invented names)",
-      "count": 18,
-      "last_seen": "2026-12-09T09:05:42"
+      "count": 19,
+      "last_seen": "2026-12-10T12:37:30"
     },
     {
       "pattern_id": "P3",
       "name": "enemy_flag_active",
       "description": "enemy alive flag must be `alive`, not `active`",
-      "count": 0,
-      "last_seen": null
+      "count": 2,
+      "last_seen": "2026-12-10T09:08:52"
     },
     {
       "pattern_id": "P4",
@@ -39,8 +39,8 @@
       "pattern_id": "P6",
       "name": "function_size",
       "description": "one function must fit in 1,900 chars (target 1,700); oversized functions (drawing, collision, ...) must be split into several smaller functions and rebuilt",
-      "count": 5,
-      "last_seen": "2026-12-09T09:06:17"
+      "count": 6,
+      "last_seen": "2026-12-10T09:07:07"
     },
     {
       "pattern_id": "P7",
@@ -48,6 +48,13 @@
       "description": "effect-state variable written by gameplay code but never read by gameplay code (assignments, init, the __gameState exposure and HUD/display reads do not count): the effect is not connected to the game (task65: shotLevel/playerSpeed)",
       "count": 1,
       "last_seen": "2026-12-09T09:06:17"
+    },
+    {
+      "pattern_id": "P9",
+      "name": "interface_mismatch",
+      "description": "code does not conform to the frozen name table (interface.json): a top-level function that is not in the table is defined, or an interface function is called with a different argument count than the table declares. Only applies to tasks that have an interface.json (2026-12-10 unit-test design)",
+      "count": 0,
+      "last_seen": null
     }
   ],
   "failures": [
@@ -365,6 +372,69 @@
       "function": "__gameState",
       "task_id": 109,
       "at": "2026-12-09T09:09:20"
+    },
+    {
+      "pattern_id": "P6",
+      "rule_id": "P6",
+      "expected": "1関数は1900字以内（目安1700字）に収めること。超える場合は、その関数を丸ごと長く作り直すのではなく、役割ごとに複数の小さな関数へ分割して作り直すこと",
+      "actual": "関数 update が 2683 字で上限 1900 字を超過",
+      "function": "update",
+      "task_id": 115,
+      "at": "2026-12-10T09:07:07"
+    },
+    {
+      "pattern_id": "P3",
+      "rule_id": null,
+      "expected": "enemy flag is `alive` only",
+      "actual": "object literal uses `active:` (active:)",
+      "function": "drawControls",
+      "task_id": 115,
+      "at": "2026-12-10T09:08:52"
+    },
+    {
+      "pattern_id": "P3",
+      "rule_id": null,
+      "expected": "enemy flag is `alive` only",
+      "actual": "`.active` read in drawControls",
+      "function": "drawControls",
+      "task_id": 115,
+      "at": "2026-12-10T09:08:52"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState は台帳が宣言した状態フィールド（playerHp, enemyHp）を全て返すこと。定義は必ず代入形 「window.__gameState = function(){ return { ..., playerHp: playerHp, enemyHp: enemyHp }; }」で window に付けること。裸の function __gameState() 宣言は不可（チェック側・土台側は代入形しか認識しない）",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 115,
+      "at": "2026-12-10T09:08:52"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState は台帳が宣言した状態フィールド（playerHp, enemyHp）を全て返すこと。定義は必ず代入形 「window.__gameState = function(){ return { ..., playerHp: playerHp, enemyHp: enemyHp }; }」で window に付けること。裸の function __gameState() 宣言は不可（チェック側・土台側は代入形しか認識しない）",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 115,
+      "at": "2026-12-10T09:10:44"
+    },
+    {
+      "pattern_id": "P8",
+      "rule_id": null,
+      "expected": "__gameState は台帳が宣言した状態フィールド（playerHp, enemyHp）を全て返すこと。定義は必ず代入形 「window.__gameState = function(){ return { ..., playerHp: playerHp, enemyHp: enemyHp }; }」で window に付けること。裸の function __gameState() 宣言は不可（チェック側・土台側は代入形しか認識しない）",
+      "actual": "__gameState does not return: playerHp, enemyHp",
+      "function": "__gameState",
+      "task_id": 115,
+      "at": "2026-12-10T09:13:16"
+    },
+    {
+      "pattern_id": "P2",
+      "rule_id": null,
+      "expected": "every used name is declared",
+      "actual": "undeclared name used: pact",
+      "function": "update",
+      "task_id": 116,
+      "at": "2026-12-10T12:37:30"
     }
   ]
 }
