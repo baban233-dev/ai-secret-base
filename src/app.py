@@ -33,6 +33,11 @@ try:
 except Exception as _us_e:  # unit-test stage must never break the whole app
     us = None
     print("unit_stage import failed: %r" % _us_e, flush=True)
+try:
+    import design_stage as ds
+except Exception as _ds_e:  # design stage must never break the whole app
+    ds = None
+    print("design_stage import failed: %r" % _ds_e, flush=True)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "secret_base.db")
@@ -156,7 +161,8 @@ def init_db():
         );
         """
     )
-    for col in ("kind TEXT NOT NULL DEFAULT 'text'", "artifact_path TEXT", "patch_of INTEGER", "auto_fixed INTEGER NOT NULL DEFAULT 0", "resume_from INTEGER"):
+    for col in ("kind TEXT NOT NULL DEFAULT 'text'", "artifact_path TEXT", "patch_of INTEGER", "auto_fixed INTEGER NOT NULL DEFAULT 0", "resume_from INTEGER",
+                "design_exempt INTEGER NOT NULL DEFAULT 0", "design_exempt_reason TEXT"):
         try:
             conn.execute("ALTER TABLE tasks ADD COLUMN " + col)
         except Exception:
@@ -1042,6 +1048,171 @@ def _is_game(task):
     return "ゲーム" in (task["title"] + task["content"])
 
 
+def _design_gate_for(task):
+    """Design-approval gate picture for a task row (2026-12-11).
+
+    Gated by default: game generation tasks (kind=artifact and the
+    existing _is_game test, or verify=true so a game request that
+    happens to lack the word ゲーム cannot slip through) and
+    resume_from tasks. Internal patch
+    tasks (patch_of set, including the mechanical fix tasks created
+    during generation) inherit the parent's approval. Non-game
+    artifacts and text tasks are not gated. An explicit exemption
+    (design_exempt + recorded reason) is the only other way through;
+    there is no silent bypass. Fail closed if design_stage is
+    unavailable for a gated task.
+    """
+    patch_of = task.get("patch_of")
+    gated = bool(task.get("kind") == "artifact"
+                 and (patch_of or task.get("resume_from")
+                      or task.get("verify") or _is_game(task)))
+    exempt = bool(task.get("design_exempt"))
+    exempt_reason = task.get("design_exempt_reason") or ""
+    if ds is None:
+        return {
+            "present": False, "valid": None, "ok": None,
+            "errors": [], "warnings": [], "summary": "",
+            "rejection": "", "hash": None, "approved": False,
+            "approval": None, "approval_stale": False,
+            "hash_match": False, "gated": gated, "exempt": exempt,
+            "exempt_reason": exempt_reason,
+            "inherit_from": patch_of,
+            "gate_open": not gated,
+            "gate_reason_code": "design_stage_unavailable"
+            if gated else "not_gated",
+            "gate_reason": "設計書ステージが使えないため、"
+            "安全側で生成を止めています。" if gated
+            else "設計書ゲートの対象外のタスクです。",
+        }
+    return ds.gate_state(task["id"], gated=gated, exempt=exempt,
+                         exempt_reason=exempt_reason,
+                         inherit_from=patch_of)
+
+
+def _park_waiting_design(task_id, gate):
+    """Park a gated task until its design is approved. Distinct
+    status so resume_waiting_loop (quota 'waiting') never picks it
+    up and starts generation on its own."""
+    db_exec(
+        "UPDATE tasks SET status='waiting_design', result=?, "
+        "updated_at=? WHERE id=?",
+        ("設計書の承認待ち：%s\n"
+         "進め方：POST /api/design/prompt（section指定）で"
+         "セクション単位の依頼文を作り、POST /api/tasks/%d/design/"
+         "sections/<section> へ1セクションずつ保存（全て揃うと"
+         "自動で組み立て・照合）→ 照合合格を確認 → "
+         "POST /api/tasks/%d/design/approve で"
+         "承認すると生成が始まります（start=false なら開始しません）。"
+         "免除する場合は理由付きで "
+         "POST /api/tasks/%d/design/exempt を使ってください。"
+         % (gate["gate_reason"], task_id, task_id, task_id),
+         now_iso(), task_id))
+
+
+def _gate_public(gate):
+    """Gate fields safe/compact for API responses."""
+    return {
+        "present": gate["present"], "valid": gate["valid"],
+        "approved": gate["approved"],
+        "approval_stale": gate["approval_stale"],
+        "hash_match": gate["hash_match"], "hash": gate["hash"],
+        "gated": gate["gated"], "exempt": gate["exempt"],
+        "exempt_reason": gate["exempt_reason"],
+        "inherit_from": gate["inherit_from"],
+        "gate_open": gate["gate_open"],
+        "gate_reason_code": gate["gate_reason_code"],
+        "gate_reason": gate["gate_reason"],
+    }
+
+
+def _approved_design_for_task(task):
+    """Approved design for generation prompts (2026-12-11).
+    Returns (design, hash, source_task_id). Only a present +
+    valid + approved design counts; exempt tasks and tasks
+    without an approved design return (None, None, None) so
+    their generation prompts stay exactly as before. Patch tasks
+    inherit the parent task's approved design."""
+    if ds is None or task.get("design_exempt"):
+        return None, None, None
+    for tid in (task.get("id"), task.get("patch_of")):
+        if tid:
+            try:
+                design, h = ds.approved_design(tid)
+            except Exception:
+                design, h = None, None
+            if design is not None:
+                return design, h, tid
+    return None, None, None
+
+
+def _record_design_use(task_id, design_hash, route, detail=""):
+    """Trace which approved design (by hash) a generation prompt
+    was built from: artifacts/task-<id>/design_use.json, deduped
+    by route+hash+detail so retries do not bloat it."""
+    import json as _json
+    try:
+        d = _artifact_dir(task_id)
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "design_use.json")
+        rows = []
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                rows = _json.load(f)
+        key = (route, design_hash, detail)
+        if not any((r.get("route"), r.get("design_hash"),
+                    r.get("detail")) == key for r in rows):
+            rows.append({"at": now_iso(), "route": route,
+                         "design_hash": design_hash,
+                         "detail": detail})
+            with open(path, "w", encoding="utf-8") as f:
+                _json.dump(rows, f, ensure_ascii=False, indent=2)
+    except Exception as _e:
+        print("design use record failed: %r" % _e, flush=True)
+
+
+def _design_ctx_for_function(task, name, route, budget=1400,
+                             with_examples=True):
+    design, h, _src = _approved_design_for_task(task)
+    if design is None:
+        return ""
+    _record_design_use(task["id"], h, route, name)
+    return ds.design_context_for_function(
+        design, name, budget=budget, with_examples=with_examples)
+
+
+def _design_ctx_overview(task, route, budget=2200):
+    design, h, _src = _approved_design_for_task(task)
+    if design is None:
+        return ""
+    _record_design_use(task["id"], h, route)
+    return ds.design_context_overview(design, budget=budget)
+
+
+def _fit_design_prompt(head, design_ctx, tail_parts, limit=3850):
+    """Assemble a generation prompt keeping the design contract
+    intact: tail parts (feedback, decls, sig list, request text)
+    are trimmed first; design_ctx is never trimmed here (its
+    builder already budgeted it)."""
+    parts = [head] + ([design_ctx] if design_ctx else []) \
+        + [t for t in tail_parts if t]
+    text = "\n\n".join(parts)
+    idx = len(parts) - 1
+    while len(text) > limit and idx >= 1:
+        if design_ctx and parts[idx] is design_ctx:
+            idx -= 1
+            continue
+        excess = len(text) - limit
+        part = parts[idx]
+        if len(part) > excess + 30:
+            parts[idx] = part[:len(part) - excess - 20] \
+                + "\n…（長さ制限のため省略）"
+        else:
+            parts[idx] = ""
+        text = "\n\n".join(p for p in parts if p)
+        idx -= 1
+    return text
+
+
 def _load_shell():
     p = os.path.join(BASE_DIR, "game_shell.html")
     with open(p, encoding="utf-8") as f:
@@ -1208,6 +1379,37 @@ def _is_small_func(name, role):
     return True
 
 
+def _single_function_prompt(task, name, args, role, decls, sig_list,
+                            feedback=""):
+    """Prompt for one function. With an approved design, that
+    function's contract + related numbers are included and kept
+    intact when fitting the per-message limit (feedback / sig
+    list / decls shrink first). Without one, the prompt is the
+    legacy text unchanged."""
+    head = (
+        "次の関数のコードだけを出力してください（この関数以外は書かない。前置き・説明・コードフェンス禁止）。\n"
+        "関数：%s(%s) — %s\n40行以内・1,700字以内（上限1,900字。超えると静的チェックP6で不合格になり、分割して作り直しになる）、コメントなし。宣言部にある名前だけを使い、新しい名前を発明しないこと。"
+        % (name, args, role))
+    ctx = _design_ctx_for_function(task, name, "function")
+    if not ctx:
+        ut = (head + "\n\n宣言部：\n%s\n\n関数一覧：\n%s\n\n依頼：%s"
+              % (decls, sig_list, task["title"]))
+        if feedback:
+            ut += "\n\n【差し戻し】\n" + feedback
+    else:
+        ut = _fit_design_prompt(head, ctx, [
+            "宣言部：\n" + decls,
+            "関数一覧：\n" + sig_list,
+            "依頼：" + task["title"],
+            ("【差し戻し】\n" + feedback) if feedback else "",
+        ])
+    if name == "__gameState":
+        ut += ("\n【__gameState の書き方（必須）】この関数だけは宣言形ではなく、"
+               "window.__gameState = function(){ return { ... }; }; の代入形で書くこと"
+               "（静的チェックP8が代入形を必須としている）。function __gameState( とは書かないこと。")
+    return ut
+
+
 def _gen_single_function(task, builder, rotation, system, name, args, role,
                          decls, sig_list, feedback=""):
     """関数1個を個別生成する（最大2試行）。戻り値は (本体, エラー)。
@@ -1215,17 +1417,8 @@ def _gen_single_function(task, builder, rotation, system, name, args, role,
     プロンプトと受理条件は従来の関数単位生成と同一。feedback が
     あれば単体テスト等の差し戻し文として末尾に付ける。"""
     task_id = task["id"]
-    ut = (
-        "次の関数のコードだけを出力してください（この関数以外は書かない。前置き・説明・コードフェンス禁止）。\n"
-        "関数：%s(%s) — %s\n40行以内・1,700字以内（上限1,900字。超えると静的チェックP6で不合格になり、分割して作り直しになる）、コメントなし。宣言部にある名前だけを使い、新しい名前を発明しないこと。\n\n"
-        "宣言部：\n%s\n\n関数一覧：\n%s\n\n依頼：%s" % (name, args, role, decls, sig_list, task["title"])
-    )
-    if feedback:
-        ut += "\n\n【差し戻し】\n" + feedback
-    if name == "__gameState":
-        ut += ("\n【__gameState の書き方（必須）】この関数だけは宣言形ではなく、"
-               "window.__gameState = function(){ return { ... }; }; の代入形で書くこと"
-               "（静的チェックP8が代入形を必須としている）。function __gameState( とは書かないこと。")
+    ut = _single_function_prompt(task, name, args, role, decls,
+                                 sig_list, feedback=feedback)
     for _try in range(2):
         if _try == 0:
             ut_try = ut
@@ -1253,13 +1446,27 @@ def _gen_func_batch(task, builder, rotation, system, batch, decls, sig_list):
     呼び出し側が個別生成にフォールバックする。"""
     task_id = task["id"]
     _lines = "\n".join("%s(%s) — %s" % f for f in batch)
-    ut = (
+    _head = (
         "次の%d個の関数のコードだけを出力してください（これら以外の関数は書かない。前置き・説明・コードフェンス禁止）。\n"
         "各関数は「function 関数名(」で始め、関数ごとに分けて書くこと。\n"
-        "各関数とも40行以内・1,700字以内（上限1,900字。超えると静的チェックP6で不合格になる）、コメントなし。宣言部にある名前だけを使い、新しい名前を発明しないこと。\n\n"
-        "対象関数：\n%s\n\n宣言部：\n%s\n\n関数一覧：\n%s\n\n依頼：%s"
-        % (len(batch), _lines, decls, sig_list, task["title"])
-    )
+        "各関数とも40行以内・1,700字以内（上限1,900字。超えると静的チェックP6で不合格になる）、コメントなし。宣言部にある名前だけを使い、新しい名前を発明しないこと。"
+        % len(batch))
+    _ctxs = [_design_ctx_for_function(task, f[0], "function-batch",
+                                      budget=550,
+                                      with_examples=False)
+             for f in batch]
+    _ctx = "\n".join(c for c in _ctxs if c)
+    if not _ctx:
+        ut = (_head + "\n\n対象関数：\n%s\n\n宣言部：\n%s\n\n"
+              "関数一覧：\n%s\n\n依頼：%s"
+              % (_lines, decls, sig_list, task["title"]))
+    else:
+        ut = _fit_design_prompt(_head, _ctx, [
+            "対象関数：\n" + _lines,
+            "宣言部：\n" + decls,
+            "関数一覧：\n" + sig_list,
+            "依頼：" + task["title"],
+        ])
     if any(f[0] == "__gameState" for f in batch):
         ut += ("\n【__gameState の書き方（必須）】この関数だけは宣言形ではなく、"
                "window.__gameState = function(){ return { ... }; }; の代入形で書くこと"
@@ -1286,13 +1493,26 @@ def _gen_game_by_functions(task, builder, rotation, system):
     3) 機械的に組み立てる。失敗したら ("", "") を返し、呼び出し側が従来方式（継ぎ足し生成）に倒す。"""
     import re as _re
     task_id = task["id"]
-    manifest_text = (
+    _manifest_head = (
         "次のゲームについて、コードはまだ書かず、設計だけを次の形式で出力してください。\n"
         "=== DECLS ===\n（状態変数と定数の宣言だけを let/const で書く。必要な状態はすべてここで宣言すること）\n"
         "=== FUNCS ===\n（関数ごとに1行：関数名(引数): 役割。init() / update(dt) / draw() は必須。他に必要な関数だけ追加し、最大12個まで）\n"
-        "【関数サイズの設計ルール（必須）】1関数は1,700字以内に収まるよう、最初から役割を小さく分けて設計すること。描画（draw）や当たり判定（checkCollisions）のような大きな仕事は、最初から複数の関数に分割して FUNCS に登録すること。1,900字を超える関数は作らない（静的チェックP6で不合格になり、分割して作り直しになる）。\n\n"
-        "依頼：%s\n%s" % (task["title"], task["content"])
-    )
+        "【関数サイズの設計ルール（必須）】1関数は1,700字以内に収まるよう、最初から役割を小さく分けて設計すること。描画（draw）や当たり判定（checkCollisions）のような大きな仕事は、最初から複数の関数に分割して FUNCS に登録すること。1,900字を超える関数は作らない（静的チェックP6で不合格になり、分割して作り直しになる）。")
+    _design_ctx = _design_ctx_overview(task, "manifest")
+    if not _design_ctx:
+        manifest_text = (_manifest_head + "\n\n依頼：%s\n%s"
+                         % (task["title"], task["content"]))
+    else:
+        # Approved design decides names/contracts: the manifest
+        # must transcribe it, not re-invent a function split.
+        manifest_text = _fit_design_prompt(
+            _manifest_head
+            + "\n【承認済み設計書がある場合】FUNCS は設計書の関数契約"
+              "通りの関数名・引数で全件登録すること（init/update/draw"
+              "が設計書に無い場合は土台必須のため追加してよい）。"
+              "DECLS は設計書の状態表通りの名前・初期値で宣言すること。",
+            _design_ctx,
+            ["依頼：%s\n%s" % (task["title"], task["content"])])
     mtext, merr = _gen_one(task_id, builder, rotation, system, manifest_text, "game-manifest", demote=GAME_LAST_RESORT_ENGINES)
     if not mtext:
         print("per-function: manifest failed: %r" % merr, flush=True)
@@ -1681,7 +1901,14 @@ def run_game_task(task, resume=False, attempt=1):
     system = builder["persona"] + "\n" + GAME_CONTRACT
     # 仕様シート：ノア（空なら レイ）が依頼を数字入りの仕様に固定してから作る（推測の余地を先に潰す）
     sheet = task.get("spec_sheet") or ""
-    if not sheet and attempt == 1 and not resume:
+    _has_design = _approved_design_for_task(task)[0] is not None
+    if _has_design and not sheet:
+        # The approved design supersedes the spec sheet; asking
+        # for a second, possibly conflicting set of numbers would
+        # only create contradictions (and spend a call).
+        print("spec sheet skipped: approved design present "
+              "task=%s" % task_id, flush=True)
+    if not sheet and attempt == 1 and not resume and not _has_design:
         spec_prompt = (
             "次のゲーム依頼を、数字入りの仕様シートに変換してください。形式は次の項目を簡潔に（全体700字以内、箇条書き）：\n"
             "■画面とスクロール / ■主人公（大きさ・速さ・移動方式） / ■攻撃（方式・射程・見た目・クールダウン） / "
@@ -1789,18 +2016,37 @@ def run_game_task(task, resume=False, attempt=1):
                 pass
     while not complete and gen_calls < 6:
         if not js:
-            user_text = (
+            _whole_head = (
                 "次の依頼のゲームについて、土台に差し込むJavaScriptだけを出力してください。"
                 "全体は短く簡潔に（目安200行以内）。1回で終わらない場合は、必ず関数の終わり（}）で止めて最後に //CONTINUE とだけ書いてください（文の途中で止めない）。"
-                "完成したら最後に //END を付けてください。\n\n依頼：%s\n%s" % (task["title"], task["content"])
-            )
+                "完成したら最後に //END を付けてください。")
+            _ctx = _design_ctx_overview(task, "whole")
+            if not _ctx:
+                user_text = (_whole_head + "\n\n依頼：%s\n%s"
+                             % (task["title"], task["content"]))
+            else:
+                user_text = _fit_design_prompt(_whole_head, _ctx, [
+                    "依頼：%s\n%s" % (task["title"],
+                                       task["content"])])
         else:
-            user_text = (
+            _cont_head = (
                 "続きです。次の関数から再開してください（前の末尾の繰り返し・文の途中からの再開は禁止）。"
                 "先頭で宣言した名前はそのまま使い、新しい名前を発明しないこと。"
-                "完成したら最後に //END、終わらなければ //CONTINUE を付けてください。\n\n依頼：%s\n\n先頭（宣言部）：\n%s\n\n前回の末尾：\n%s"
-                % (task["title"], js[:1000], js[-1200:])
-            )
+                "完成したら最後に //END、終わらなければ //CONTINUE を付けてください。")
+            _ctx = _design_ctx_overview(task, "whole-continue",
+                                        budget=1400)
+            if not _ctx:
+                user_text = (_cont_head
+                             + "\n\n依頼：%s\n\n先頭（宣言部）：\n%s"
+                               "\n\n前回の末尾：\n%s"
+                             % (task["title"], js[:1000],
+                                js[-1200:]))
+            else:
+                user_text = _fit_design_prompt(_cont_head, _ctx, [
+                    "依頼：" + task["title"],
+                    "先頭（宣言部）：\n" + js[:1000],
+                    "前回の末尾：\n" + js[-1200:],
+                ])
         content, error = _gen_call_resilient(task_id, builder, rotation,
                                              system, user_text, "game-part",
                                              demote=GAME_LAST_RESORT_ENGINES)
@@ -2084,6 +2330,19 @@ def _patch_prompt(task, code, funcs):
     _ledger_fields = _ledger_declared_fields(task.get("patch_of"))
     if _ledger_fields and "__gameState" in funcs:
         parts.append(_gamestate_form_note(_ledger_fields))
+    # Approved-design contracts for the functions being patched.
+    # Added before the body budget below is computed, so function
+    # bodies shrink to fit -- the contract is never the part cut.
+    _ctx_budget = max(300, min(1200, 3700
+                               - sum(len(p) for p in parts) - 500))
+    _ctxs = [_design_ctx_for_function(
+                 task, _n, "patch",
+                 budget=max(300, _ctx_budget // max(1, len(chosen))),
+                 with_examples=False)
+             for _s, _l, _n, _b in chosen]
+    _ctx = "\n".join(c for c in _ctxs if c)
+    if _ctx:
+        parts.append(_ctx)
     # Prompt budget: the binding limit is per-message (4,000 chars per
     # message in the Private AI Worker's validation; total cap is
     # 20,000). The 2026-12-08 note read this as a system+user total,
@@ -2712,6 +2971,17 @@ def run_resume_task(task):
         sp = os.path.join(seed_dir, name)
         if os.path.exists(sp):
             _shutil.copyfile(sp, os.path.join(own_dir, name))
+    # Approved design lives on the resume task; patch tasks in
+    # the loop below point at the seed, so copy design + approval
+    # to the seed for them to inherit the contracts (hash same).
+    _design, _dhash, _dsrc = _approved_design_for_task(task)
+    if _design is not None:
+        for name in ("design.json", "design_approval.json"):
+            sp = os.path.join(own_dir, name)
+            if os.path.exists(sp):
+                _shutil.copyfile(sp, os.path.join(seed_dir, name))
+        _record_design_use(task_id, _dhash, "resume-seed-copy",
+                           "seed=%d" % seed_id)
 
     def _evaluate():
         if gp is None:
@@ -2928,13 +3198,19 @@ def run_artifact_task(task, resume=False, attempt=1):
     complete = "</html>" in code
     while not complete and gen_calls < 6:
         if not code:
-            user_text = (
+            _art_head = (
                 "次の依頼に対して、単一HTMLファイルのコードを出力してください。"
                 "全体は短く保ってください（簡潔な実装、目安300行以内。機能は依頼の核だけに絞る）。"
                 "1回の出力で終わらない場合は、途中で止めて最後に <!--CONTINUE--> とだけ書いてください。"
-                "完成したら最後に <!--END--> を付けてください。\n\n依頼：%s\n%s"
-                % (task["title"], task["content"])
-            )
+                "完成したら最後に <!--END--> を付けてください。")
+            _ctx = _design_ctx_overview(task, "artifact-whole")
+            if not _ctx:
+                user_text = (_art_head + "\n\n依頼：%s\n%s"
+                             % (task["title"], task["content"]))
+            else:
+                user_text = _fit_design_prompt(_art_head, _ctx, [
+                    "依頼：%s\n%s" % (task["title"],
+                                       task["content"])])
         else:
             user_text = (
                 "続きです。この末尾に直接続くコードだけを出力してください（末尾の繰り返し禁止、前置き禁止）。"
@@ -3018,6 +3294,12 @@ def resume_waiting_loop():
             rows = db_query("SELECT * FROM tasks WHERE status='waiting' AND kind='artifact' ORDER BY id LIMIT 1")
             if not rows:
                 continue
+            _gate = _design_gate_for(rows[0])
+            if not _gate["gate_open"]:
+                # Pre-gate 'waiting' game task without an approved
+                # design: park it visibly instead of auto-generating.
+                _park_waiting_design(rows[0]["id"], _gate)
+                continue
             code_, usage = pa.get_usage()
             engines = (usage or {}).get("engines") or {}
             if any(v.get("enabled") and v.get("status") == "available" for v in engines.values()):
@@ -3032,6 +3314,10 @@ def run_task(task_id):
         if not rows:
             return
         task = rows[0]
+        _gate = _design_gate_for(task)
+        if not _gate["gate_open"]:
+            _park_waiting_design(task_id, _gate)
+            return
         if task.get("resume_from"):
             run_resume_task(task)
             return
@@ -3137,12 +3423,44 @@ def create_task():
         assignee = "kai"
     if kind == "artifact" and assignee not in ("kai",):
         assignee = "kai"
+    # Design-approval gate inputs (2026-12-11). Exemption is explicit
+    # and must carry a recorded reason; a bundled design is saved but
+    # still needs the separate approve step before generation.
+    design_exempt = 1 if body.get("design_exempt") else 0
+    design_exempt_reason = (body.get("design_exempt_reason")
+                            or "").strip()
+    if design_exempt and not design_exempt_reason:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_EXEMPT_REASON_REQUIRED"}), 400
+    design = body.get("design")
+    if design is not None and not isinstance(design, dict):
+        return jsonify({"ok": False,
+                        "error": "DESIGN_MUST_BE_OBJECT"}), 400
+    if design is not None and ds is None:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_STAGE_UNAVAILABLE"}), 503
+    start = body.get("start", True)
     task_id = db_exec(
-        "INSERT INTO tasks (title, content, assignee, engine, verify, kind, patch_of, resume_from, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?, 'queued',?,?)",
-        (title, content, assignee, EMP_BY_ID[assignee]["engine"], verify, kind, patch_of, resume_from, now_iso(), now_iso()),
+        "INSERT INTO tasks (title, content, assignee, engine, verify, kind, patch_of, resume_from, design_exempt, design_exempt_reason, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?, 'queued',?,?)",
+        (title, content, assignee, EMP_BY_ID[assignee]["engine"], verify, kind, patch_of, resume_from, design_exempt, design_exempt_reason or None, now_iso(), now_iso()),
     )
-    threading.Thread(target=run_task, args=(task_id,), daemon=True).start()
-    return jsonify({"ok": True, "task_id": task_id, "assignee": assignee, "kind": kind})
+    if design is not None:
+        ds.save_design(task_id, design)
+    _rows = db_query("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    gate = _design_gate_for(_rows[0])
+    if not gate["gate_open"]:
+        _park_waiting_design(task_id, gate)
+        status = "waiting_design"
+    elif start is False:
+        status = "queued"
+    else:
+        status = "queued"
+        threading.Thread(target=run_task, args=(task_id,),
+                         daemon=True).start()
+    return jsonify({"ok": True, "task_id": task_id,
+                    "assignee": assignee, "kind": kind,
+                    "status": status,
+                    "design_gate": _gate_public(gate)})
 
 
 def task_phase(task):
@@ -3154,6 +3472,8 @@ def task_phase(task):
         return "受付済み（順番待ち）"
     if task["status"] == "waiting":
         return "無料枠の回復待ち（自動で続きを作ります）"
+    if task["status"] == "waiting_design":
+        return "設計書の承認待ち（生成はまだ始まっていません）"
     execs = db_query("SELECT employee_id, status FROM executions WHERE task_id = ? ORDER BY id", (task["id"],))
     done_emps = [e["employee_id"] for e in execs if e["status"] == "success"]
     assignee = task["assignee"]
@@ -3172,10 +3492,43 @@ def resume_task(task_id):
     if not rows:
         return jsonify({"ok": False, "error": "NOT_FOUND"}), 404
     task = rows[0]
-    if task.get("kind") != "artifact" or task["status"] not in ("failed", "waiting"):
+    if task.get("kind") != "artifact" or task["status"] not in ("failed", "waiting", "waiting_design"):
         return jsonify({"ok": False, "error": "NOT_RESUMABLE"}), 400
-    threading.Thread(target=run_artifact_task, args=(task, True), daemon=True).start()
-    return jsonify({"ok": True})
+    gate = _design_gate_for(task)
+    if not gate["gate_open"]:
+        _park_waiting_design(task_id, gate)
+        return jsonify({"ok": False, "error": "DESIGN_GATE_CLOSED",
+                        "design_gate": _gate_public(gate)}), 409
+    if task["status"] == "waiting_design":
+        # Never generated yet: go through the normal entry so a
+        # resume_from task takes the resume route and a fresh task
+        # takes the fresh route.
+        threading.Thread(target=run_task, args=(task_id,),
+                         daemon=True).start()
+    else:
+        threading.Thread(target=run_artifact_task,
+                         args=(task, True), daemon=True).start()
+    return jsonify({"ok": True, "design_gate": _gate_public(gate)})
+
+
+@app.route("/api/tasks/<int:task_id>/start", methods=["POST"])
+def start_task(task_id):
+    # Start a task created with start=false, or parked in
+    # waiting_design after approval/exemption. Gate still applies.
+    rows = db_query("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    if not rows:
+        return jsonify({"ok": False, "error": "NOT_FOUND"}), 404
+    task = rows[0]
+    if task["status"] not in ("queued", "waiting_design"):
+        return jsonify({"ok": False, "error": "NOT_STARTABLE"}), 400
+    gate = _design_gate_for(task)
+    if not gate["gate_open"]:
+        _park_waiting_design(task_id, gate)
+        return jsonify({"ok": False, "error": "DESIGN_GATE_CLOSED",
+                        "design_gate": _gate_public(gate)}), 409
+    threading.Thread(target=run_task, args=(task_id,),
+                     daemon=True).start()
+    return jsonify({"ok": True, "design_gate": _gate_public(gate)})
 
 
 @app.route("/api/tasks", methods=["GET"])
@@ -3184,6 +3537,14 @@ def list_tasks():
     for r in rows:
         r["phase"] = task_phase(r)
         r["artifact_url"] = ("/artifacts/%d/" % r["id"]) if r.get("artifact_path") else None
+        if r.get("kind") == "artifact":
+            _g = _design_gate_for(r)
+            r["design_gate"] = {
+                "gate_open": _g["gate_open"],
+                "gate_reason_code": _g["gate_reason_code"],
+                "present": _g["present"], "valid": _g["valid"],
+                "approved": _g["approved"], "exempt": _g["exempt"],
+            }
         r.pop("content", None)
         r.pop("result", None)
     return jsonify({"ok": True, "tasks": rows})
@@ -3195,7 +3556,339 @@ def get_task(task_id):
     if not rows:
         return jsonify({"ok": False, "error": "NOT_FOUND"}), 404
     execs = db_query("SELECT employee_id, engine_id, status, error, created_at FROM executions WHERE task_id = ? ORDER BY id", (task_id,))
-    return jsonify({"ok": True, "task": rows[0], "executions": execs})
+    return jsonify({"ok": True, "task": rows[0], "executions": execs,
+                    "design_gate": _gate_public(
+                        _design_gate_for(rows[0]))})
+
+
+@app.route("/api/tasks/<int:task_id>/design-check", methods=["GET"])
+def design_check(task_id):
+    # Read-only design + approval-gate state. Tasks without
+    # design.json still return present=False / valid=None as before,
+    # now with approved/gate_open/gate_reason added.
+    if ds is None:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_STAGE_UNAVAILABLE"}), 503
+    try:
+        rows = db_query("SELECT * FROM tasks WHERE id = ?",
+                        (task_id,))
+        if rows:
+            chk = _design_gate_for(rows[0])
+        else:
+            chk = ds.check_task_design(task_id)
+        return jsonify({"ok": True, "present": chk["present"],
+                        "valid": chk["valid"],
+                        "errors": chk["errors"],
+                        "warnings": chk["warnings"],
+                        "summary": chk["summary"],
+                        "rejection": chk["rejection"],
+                        "hash": chk.get("hash"),
+                        "approved": chk["approved"],
+                        "approval": chk["approval"],
+                        "approval_stale": chk["approval_stale"],
+                        "hash_match": chk["hash_match"],
+                        "gated": chk["gated"],
+                        "exempt": chk["exempt"],
+                        "exempt_reason": chk["exempt_reason"],
+                        "inherit_from": chk["inherit_from"],
+                        "gate_open": chk["gate_open"],
+                        "gate_reason_code": chk["gate_reason_code"],
+                        "gate_reason": chk["gate_reason"],
+                        "sections": ds.design_sections_status(
+                            task_id)})
+    except Exception as e:
+        return jsonify({"ok": False, "error": "DESIGN_CHECK_FAIL",
+                        "detail": str(e)}), 500
+
+
+@app.route("/api/tasks/<int:task_id>/design", methods=["POST"])
+def design_save(task_id):
+    # Save a design document (invalid is allowed: work in progress).
+    # Saving different content invalidates any earlier approval by
+    # hash mismatch; gate state in the response shows that.
+    if ds is None:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_STAGE_UNAVAILABLE"}), 503
+    rows = db_query("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    if not rows:
+        return jsonify({"ok": False, "error": "NOT_FOUND"}), 404
+    body = request.get_json(silent=True) or {}
+    design = body.get("design", body)
+    if not isinstance(design, dict):
+        return jsonify({"ok": False,
+                        "error": "DESIGN_MUST_BE_OBJECT"}), 400
+    ds.save_design(task_id, design)
+    task = rows[0]
+    gate = _design_gate_for(task)
+    if task["status"] in ("queued", "waiting_design") \
+            and not gate["gate_open"]:
+        _park_waiting_design(task_id, gate)
+    return jsonify({"ok": True, "present": gate["present"],
+                    "valid": gate["valid"],
+                    "errors": gate["errors"],
+                    "warnings": gate["warnings"],
+                    "summary": gate["summary"],
+                    "rejection": gate["rejection"],
+                    "hash": gate["hash"],
+                    "approved": gate["approved"],
+                    "approval_stale": gate["approval_stale"],
+                    "hash_match": gate["hash_match"],
+                    "gate_open": gate["gate_open"],
+                    "gate_reason_code": gate["gate_reason_code"],
+                    "gate_reason": gate["gate_reason"]})
+
+
+@app.route("/api/tasks/<int:task_id>/design/approve",
+           methods=["POST"])
+def design_approve(task_id):
+    # Approve only a present, valid design. By default approval of a
+    # waiting task starts generation; start=false records approval
+    # without starting (used for checks and deliberate pauses).
+    if ds is None:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_STAGE_UNAVAILABLE"}), 503
+    rows = db_query("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    if not rows:
+        return jsonify({"ok": False, "error": "NOT_FOUND"}), 404
+    body = request.get_json(silent=True) or {}
+    approved_by = (body.get("approved_by") or "user").strip() \
+        or "user"
+    try:
+        rec = ds.approve_design(task_id, approved_by, now_iso())
+    except ValueError as e:
+        gate = _design_gate_for(rows[0])
+        return jsonify({"ok": False, "error": str(e),
+                        "valid": gate["valid"],
+                        "errors": gate["errors"],
+                        "rejection": gate["rejection"],
+                        "design_gate": _gate_public(gate)}), 409
+    task = rows[0]
+    gate = _design_gate_for(task)
+    started = False
+    if body.get("start", True) is not False \
+            and task["status"] in ("waiting_design", "queued"):
+        threading.Thread(target=run_task, args=(task_id,),
+                         daemon=True).start()
+        started = True
+    elif task["status"] == "waiting_design":
+        db_exec("UPDATE tasks SET result=?, updated_at=? WHERE id=?",
+                ("設計書は承認済みです（承認者：%s）。生成はまだ"
+                 "開始していません。POST /api/tasks/%d/start で"
+                 "開始できます。" % (approved_by, task_id),
+                 now_iso(), task_id))
+    return jsonify({"ok": True, "approval": rec,
+                    "started": started,
+                    "design_gate": _gate_public(gate)})
+
+
+@app.route("/api/tasks/<int:task_id>/design/exempt",
+           methods=["POST"])
+def design_exempt(task_id):
+    # Explicit, recorded exemption for a task that already exists.
+    # Reason is mandatory; without it the gate stays closed.
+    rows = db_query("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    if not rows:
+        return jsonify({"ok": False, "error": "NOT_FOUND"}), 404
+    body = request.get_json(silent=True) or {}
+    reason = (body.get("reason")
+              or body.get("design_exempt_reason") or "").strip()
+    if not reason:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_EXEMPT_REASON_REQUIRED"}), 400
+    db_exec("UPDATE tasks SET design_exempt=1, "
+            "design_exempt_reason=?, updated_at=? WHERE id=?",
+            (reason, now_iso(), task_id))
+    task = db_query("SELECT * FROM tasks WHERE id = ?",
+                    (task_id,))[0]
+    gate = _design_gate_for(task)
+    started = False
+    if body.get("start", True) is not False \
+            and task["status"] in ("waiting_design", "queued") \
+            and gate["gate_open"]:
+        threading.Thread(target=run_task, args=(task_id,),
+                         daemon=True).start()
+        started = True
+    return jsonify({"ok": True, "started": started,
+                    "design_gate": _gate_public(gate)})
+
+
+def _design_response(task, gate, extra=None):
+    out = {"ok": True, "present": gate["present"],
+           "valid": gate["valid"], "errors": gate["errors"],
+           "warnings": gate["warnings"],
+           "summary": gate["summary"],
+           "rejection": gate["rejection"],
+           "hash": gate["hash"], "approved": gate["approved"],
+           "approval_stale": gate["approval_stale"],
+           "hash_match": gate["hash_match"],
+           "gate_open": gate["gate_open"],
+           "gate_reason_code": gate["gate_reason_code"],
+           "gate_reason": gate["gate_reason"],
+           "sections": ds.design_sections_status(task["id"])}
+    if extra:
+        out.update(extra)
+    return out
+
+
+@app.route("/api/tasks/<int:task_id>/design/sections",
+           methods=["GET"])
+def design_sections(task_id):
+    # Section-split intake status: present / missing sections.
+    if ds is None:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_STAGE_UNAVAILABLE"}), 503
+    rows = db_query("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    if not rows:
+        return jsonify({"ok": False, "error": "NOT_FOUND"}), 404
+    gate = _design_gate_for(rows[0])
+    return jsonify(_design_response(rows[0], gate))
+
+
+@app.route("/api/tasks/<int:task_id>/design/sections/<section>",
+           methods=["POST"])
+def design_section_save(task_id, section):
+    # Save ONE design section (dict body, {"section_data": {...}},
+    # or {"text": "<raw AI response>"}). Unparsable text is not
+    # stored; the error names the section so only it is re-asked.
+    # When the set completes, design.json is assembled + validated
+    # automatically; approval stays a separate step.
+    if ds is None:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_STAGE_UNAVAILABLE"}), 503
+    rows = db_query("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    if not rows:
+        return jsonify({"ok": False, "error": "NOT_FOUND"}), 404
+    body = request.get_json(silent=True) or {}
+    if "text" in body:
+        payload = body.get("text")
+    elif "section_data" in body:
+        payload = body.get("section_data")
+    else:
+        payload = body
+    try:
+        saved = ds.save_design_section(task_id, section, payload)
+    except ValueError as e:
+        return jsonify({
+            "ok": False, "error": str(e), "section": section,
+            "sections": ds.design_sections_status(task_id)}), 400
+    task = rows[0]
+    gate = _design_gate_for(task)
+    if task["status"] in ("queued", "waiting_design") \
+            and not gate["gate_open"]:
+        _park_waiting_design(task_id, gate)
+    return jsonify(_design_response(task, gate, {
+        "section": saved["section"],
+        "assembled": saved["assembled"]}))
+
+
+@app.route("/api/tasks/<int:task_id>/design/assemble",
+           methods=["POST"])
+def design_assemble(task_id):
+    # Explicit assembly from stored sections (saving the last
+    # section already assembles; this is for re-assembly).
+    if ds is None:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_STAGE_UNAVAILABLE"}), 503
+    rows = db_query("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    if not rows:
+        return jsonify({"ok": False, "error": "NOT_FOUND"}), 404
+    try:
+        ds.assemble_design(task_id)
+    except ValueError as e:
+        return jsonify({
+            "ok": False, "error": str(e),
+            "sections": ds.design_sections_status(task_id)}), 409
+    task = rows[0]
+    gate = _design_gate_for(task)
+    if task["status"] in ("queued", "waiting_design") \
+            and not gate["gate_open"]:
+        _park_waiting_design(task_id, gate)
+    return jsonify(_design_response(task, gate,
+                                    {"assembled": True}))
+
+
+@app.route("/api/design/validate", methods=["POST"])
+def design_validate():
+    # Validate a design document body; nothing is saved, no AI call.
+    if ds is None:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_STAGE_UNAVAILABLE"}), 503
+    body = request.get_json(silent=True) or {}
+    design = body.get("design", body)
+    # Optional caller-supplied spec numbers (timing ranges, hit
+    # thresholds, initial values...) checked against the design.
+    result = ds.validate_design(
+        design, spec_numbers=body.get("spec_numbers"))
+    return jsonify({
+        "ok": True,
+        "valid": result["ok"],
+        "errors": result["errors"],
+        "warnings": result["warnings"],
+        "summary": ds.build_approval_summary(design),
+        "rejection": ds.build_rejection_message(design, result),
+    })
+
+
+@app.route("/api/tasks/<int:task_id>/design/spec-numbers",
+           methods=["POST"])
+def design_spec_numbers_save(task_id):
+    # Save caller-supplied spec numbers for this task. From then
+    # on the gate/approval validation compares the design against
+    # them (artifacts/task-<id>/spec_numbers.json). The numbers
+    # themselves are the caller's responsibility; nothing is
+    # hard-coded in the checker.
+    if ds is None:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_STAGE_UNAVAILABLE"}), 503
+    rows = db_query("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    if not rows:
+        return jsonify({"ok": False, "error": "NOT_FOUND"}), 404
+    body = request.get_json(silent=True) or {}
+    spec_numbers = body.get("spec_numbers", body)
+    try:
+        ds.save_spec_numbers(task_id, spec_numbers)
+        gate = _design_gate_for(rows[0])
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+    return jsonify(_design_response(rows[0], gate,
+                                    {"spec_numbers_saved": True}))
+
+
+@app.route("/api/design/prompt", methods=["POST"])
+def design_prompt():
+    # Build the request text for the staff designer. Text only;
+    # this endpoint never calls an AI engine. With "section", the
+    # prompt asks for that one section only (compact JSON, sized
+    # under the response cutoff); prior sections come from
+    # "prior_sections" in the body or, with "task_id", from the
+    # sections already stored for that task.
+    if ds is None:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_STAGE_UNAVAILABLE"}), 503
+    body = request.get_json(silent=True) or {}
+    section = body.get("section")
+    if not section:
+        prompt = ds.build_design_prompt(body.get("spec", ""),
+                                        body.get("rules") or [])
+        return jsonify({"ok": True, "prompt": prompt,
+                        "prompt_chars": len(prompt)})
+    prior = body.get("prior_sections")
+    if prior is None and body.get("task_id"):
+        prior = {k: v for k, v in
+                 ds.load_design_sections(
+                     int(body["task_id"])).items() if v is not None}
+    try:
+        prompt = ds.build_design_section_prompt(
+            body.get("spec", ""), body.get("rules") or [],
+            section, prior_sections=prior,
+            function_names=body.get("function_names"))
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+    return jsonify({"ok": True, "section": section,
+                    "prompt": prompt,
+                    "prompt_chars": len(prompt),
+                    "output_budget_chars":
+                        ds.SECTION_OUTPUT_BUDGET})
 
 
 @app.route("/api/employees", methods=["GET"])
@@ -3303,8 +3996,8 @@ async function loadEmps(){
   document.getElementById('emps').innerHTML=(d.employees||[]).map(e=>'<span class="emp">'+e.name+'｜'+e.role+'（'+e.engine+'）</span>').join('');
 }
 let openId=null; const prevStatus={};
-const statusLabel={queued:'受付済み',running:'実行中',done:'完了',failed:'失敗',waiting:'枠の回復待ち'};
-const statusColor={queued:'#8a6d1f',running:'#1f4e8a',done:'#1e6b34',failed:'#8a2a2a',waiting:'#6b4e8a'};
+const statusLabel={queued:'受付済み',running:'実行中',done:'完了',failed:'失敗',waiting:'枠の回復待ち',waiting_design:'設計書の承認待ち'};
+const statusColor={queued:'#8a6d1f',running:'#1f4e8a',done:'#1e6b34',failed:'#8a2a2a',waiting:'#6b4e8a',waiting_design:'#8a5a1f'};
 async function loadTasks(){
   const r=await fetch('/api/tasks'); const d=await r.json();
   const names={rei:'レイ',minato:'ミナト',noa:'ノア',kai:'カイ',shion:'シオン'};
@@ -3318,7 +4011,7 @@ async function loadTasks(){
     (t.status==='running'||t.status==='queued'?'<span class="badge">⏳ '+t.phase+'</span> ':'')+
     (t.artifact_url?'<a href="'+t.artifact_url+'" target="_blank" style="color:#7db4ff">📦 実物を開く</a> ':'')+
     (t.artifact_url&&t.status==='done'?'<a href="#" onclick="patchTask('+t.id+');return false" style="color:#ffd257">🔧 直す</a> ':'')+
-    ((t.status==='failed'||t.status==='waiting')&&t.kind==='artifact'?'<a href="#" onclick="resumeTask('+t.id+');return false" style="color:#ffd257">▶ 続きを作る</a> ':'')+
+    ((t.status==='failed'||t.status==='waiting'||t.status==='waiting_design')&&t.kind==='artifact'?'<a href="#" onclick="resumeTask('+t.id+');return false" style="color:#ffd257">▶ 続きを作る</a> ':'')+
     '<a href="#" onclick="toggle('+t.id+');return false" style="color:#7db4ff">開く</a><div id="d'+t.id+'"></div></div>').join('')||'まだタスクがありません';
   if(openId) showDetail(openId);
 }
@@ -3348,7 +4041,7 @@ async function patchTask(id){
 async function resumeTask(id){
   const r=await fetch('/api/tasks/'+id+'/resume',{method:'POST'});
   const d=await r.json();
-  alert(d.ok?'続きの生成を始めました':(d.error||'失敗'));
+  alert(d.ok?'続きの生成を始めました':((d.design_gate&&d.design_gate.gate_reason)||d.error||'失敗'));
   loadTasks();
 }
 loadStatus(); loadEmps(); loadTasks(); setInterval(loadTasks, 5000);
