@@ -3807,6 +3807,67 @@ def design_assemble(task_id):
                                     {"assembled": True}))
 
 
+@app.route("/api/tasks/<int:task_id>/design/diff", methods=["POST"])
+def design_diff_apply(task_id):
+    # Diff intake (2026-12-12): the planner returns only changed
+    # entries ({"ops":[...]} or {"text": "<raw AI response>"}).
+    # The machine applies them to a copy and a diff gate rejects
+    # any diff whose validation gets worse (more errors, or a new
+    # error code); rejected diffs leave design.json untouched.
+    # Accepted diffs save design.json and re-sync section files.
+    # Approval stays a separate step; this never starts generation.
+    if ds is None:
+        return jsonify({"ok": False,
+                        "error": "DESIGN_STAGE_UNAVAILABLE"}), 503
+    rows = db_query("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    if not rows:
+        return jsonify({"ok": False, "error": "NOT_FOUND"}), 404
+    body = request.get_json(silent=True) or {}
+    # Optional mechanical scope ("allowed": {max_ops, allow:[...]});
+    # the same declaration the diff prompt was built with.
+    # Out-of-scope ops are dropped with reasons, the rest is
+    # evaluated (partial acceptance).  No declaration = legacy.
+    allowed = body.get("allowed") if isinstance(body, dict) else None
+    if isinstance(body, dict) and "text" in body:
+        payload = body.get("text")
+    elif isinstance(body, dict) and "ops" in body:
+        payload = {"ops": body.get("ops")}
+        if body.get("unresolved") is not None:
+            payload["unresolved"] = body.get("unresolved")
+    else:
+        payload = body
+    try:
+        result = ds.apply_design_diff_to_task(
+            task_id, payload, recorded_at=now_iso(),
+            allowed=allowed)
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e),
+                        "accepted": False}), 400
+    task = rows[0]
+    gate = _design_gate_for(task)
+    if task["status"] in ("queued", "waiting_design") \
+            and not gate["gate_open"]:
+        _park_waiting_design(task_id, gate)
+    return jsonify(_design_response(task, gate, {
+        "accepted": result["accepted"],
+        "diff_reason": result["reason"],
+        "before_errors": len(result["before"]["errors"]),
+        "after_errors": len(result["after"]["errors"]),
+        "new_error_codes": result["new_error_codes"],
+        "ops_applied": len(result["ops"])
+        if result["accepted"] else 0,
+        "partial": result["partial"],
+        "ops_dropped": len(result["dropped_ops"]),
+        "dropped_ops": result["dropped_ops"],
+        "synced_access": result.get("synced_access") or [],
+        "allowed": result.get("allowed"),
+        "diff_feedback": result["feedback"],
+        "unresolved": result["unresolved"],
+        "lessons": result.get("lessons"),
+        "parts": result.get("parts"),
+    }))
+
+
 @app.route("/api/design/validate", methods=["POST"])
 def design_validate():
     # Validate a design document body; nothing is saved, no AI call.
@@ -3866,10 +3927,68 @@ def design_prompt():
         return jsonify({"ok": False,
                         "error": "DESIGN_STAGE_UNAVAILABLE"}), 503
     body = request.get_json(silent=True) or {}
+    # Spec stage (2026-12-12): {"stage": "spec", "idea": "...",
+    # "target_device": "smartphone"|"keyboard"} builds the
+    # blank-finding prompt for Noah (decided vs assumptions;
+    # recommended options adopted, shown together at approval).
+    if body.get("stage") == "spec" or body.get("idea") is not None:
+        try:
+            prompt = ds.build_spec_prompt(
+                body.get("idea", body.get("spec", "")),
+                target_device=body.get("target_device"))
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        return jsonify({"ok": True, "stage": "spec",
+                        "prompt": prompt,
+                        "prompt_chars": len(prompt)})
+    # Diff stage (2026-12-12): {"stage": "diff", "task_id": N,
+    # "scope": ["layout"|"state"|"functions"|"rules", ...]} builds
+    # a diff-fix prompt from the task's current design + validation
+    # errors + assumptions.  Text only; no AI call here.
+    if body.get("stage") == "diff":
+        if not body.get("task_id"):
+            return jsonify({"ok": False,
+                            "error": "DIFF_PROMPT_TASK_ID_REQUIRED"}), 400
+        design = ds.load_design(int(body["task_id"]))
+        if design is None:
+            return jsonify({"ok": False,
+                            "error": "DESIGN_NOT_PRESENT"}), 404
+        result = ds.validate_design(
+            design,
+            spec_numbers=ds.load_spec_numbers(int(body["task_id"])))
+        try:
+            prompt = ds.build_design_diff_prompt(
+                design, result=result, scope=body.get("scope"),
+                assumptions=body.get("assumptions"),
+                target_device=body.get("target_device"),
+                feedback=(body.get("feedback")
+                          or body.get("rejection_reason")),
+                allowed=body.get("allowed"))
+        except ValueError as e:
+            # Protected blocks (name registry/errors/form) alone
+            # exceed the prompt limit: refuse a cut-off prompt
+            # and tell the caller to split the scope.
+            return jsonify({"ok": False, "error": str(e)}), 400
+        return jsonify({"ok": True, "stage": "diff",
+                        "prompt": prompt,
+                        "prompt_chars": len(prompt),
+                        "feedback_reserve_chars": (
+                            0 if (body.get("feedback")
+                                  or body.get("rejection_reason"))
+                            else ds.DIFF_PROMPT_FEEDBACK_RESERVE),
+                        "allowed": ds.normalize_diff_allow(
+                            body.get("allowed")),
+                        "lessons_included": (
+                            "[教訓（保護" in prompt),
+                        "parts_included": (
+                            "[設計部品（保護" in prompt),
+                        "errors": len(result["errors"])})
     section = body.get("section")
     if not section:
-        prompt = ds.build_design_prompt(body.get("spec", ""),
-                                        body.get("rules") or [])
+        prompt = ds.build_design_prompt(
+            body.get("spec", ""), body.get("rules") or [],
+            target_device=body.get("target_device"),
+            assumptions=body.get("assumptions"))
         return jsonify({"ok": True, "prompt": prompt,
                         "prompt_chars": len(prompt)})
     prior = body.get("prior_sections")
@@ -3881,7 +4000,9 @@ def design_prompt():
         prompt = ds.build_design_section_prompt(
             body.get("spec", ""), body.get("rules") or [],
             section, prior_sections=prior,
-            function_names=body.get("function_names"))
+            function_names=body.get("function_names"),
+            target_device=body.get("target_device"),
+            assumptions=body.get("assumptions"))
     except ValueError as e:
         return jsonify({"ok": False, "error": str(e)}), 400
     return jsonify({"ok": True, "section": section,

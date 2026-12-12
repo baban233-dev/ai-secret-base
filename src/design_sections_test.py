@@ -26,7 +26,9 @@ def load(name):
 def split_sections(design):
     return {
         "layout": {k: design[k] for k in
-                   ("title", "layout", "hit_rules", "input_map")},
+                   ("title", "target_device", "assumptions",
+                    "loop", "layout", "hit_rules", "input_map")
+                   if k in design},
         "state": {k: design[k] for k in
                   ("timing", "state", "transitions", "invariants")
                   if k in design},

@@ -1,634 +1,746 @@
 {
-  "_fixture_note": "型の検証用フィクスチャ。個別ゲームの設計として使わないこと。",
-  "functions": [
+ "_fixture_note": "型の検証用フィクスチャ。個別ゲームの設計として使わないこと。",
+ "assumptions": [
+  {
+   "assumed": "smartphone（既定）で全アクションにタップ領域",
+   "item": "対象デバイス",
+   "kind": "input_device",
+   "reason": "依頼時に例外宣言なし",
+   "refs": [
+    "target_device",
+    "input_map:tap:left_punch_button",
+    "input_map:key:KeyA",
+    "input_map:tap:guard_button",
+    "input_map:key:KeyX",
+    "input_map:tap:reset_button"
+   ],
+   "value": "smartphone"
+  }
+ ],
+ "functions": [
+  {
+   "args": [
     {
+     "name": "gap",
+     "type": "number"
+    }
+   ],
+   "calls": [],
+   "examples": [
+    {
+     "given": {
       "args": [
-        {
-          "name": "gap",
-          "type": "number"
-        }
-      ],
-      "calls": [],
-      "examples": [
-        {
-          "given": {
-            "args": [
-              120
-            ]
-          },
-          "rule": "R1",
-          "then": {
-            "returns": true
-          },
-          "when": "punchInRange(120)"
-        },
-        {
-          "given": {
-            "args": [
-              151
-            ]
-          },
-          "rule": "R1",
-          "then": {
-            "returns": false
-          },
-          "when": "punchInRange(151)"
-        }
-      ],
-      "name": "punchInRange",
-      "reads": [],
-      "returns": {
-        "description": "射程内ならtrue",
-        "type": "boolean"
-      },
-      "role": "パンチが射程内か判定する",
-      "rules": [
-        "R1"
-      ],
-      "writes": [],
-      "kind": "hit"
-    },
-    {
-      "args": [
-        {
-          "name": "action",
-          "type": "string"
-        }
-      ],
-      "calls": [
-        "punchInRange"
-      ],
-      "examples": [
-        {
-          "given": {
-            "input": "tap:left_punch_button",
-            "setup": {
-              "enemyHp": 10,
-              "punchCooldown": 0
-            }
-          },
-          "rule": "R2",
-          "then": {
-            "returns": {
-              "damage": 1,
-              "hit": true
-            },
-            "state": {
-              "punchCooldown": 0.3
-            }
-          },
-          "when": "checkPunch('left_punch')"
-        }
-      ],
-      "name": "checkPunch",
-      "reads": [
-        "punchCooldown"
-      ],
-      "returns": {
-        "description": "{hit:boolean, damage:number}",
-        "type": "object"
-      },
-      "role": "パンチ入力を命中判定に変換する",
-      "rules": [
-        "R2"
-      ],
-      "writes": [
-        "punchCooldown"
-      ],
-      "kind": "logic"
-    },
-    {
-      "args": [
-        {
-          "name": "action",
-          "type": "string"
-        }
-      ],
-      "calls": [],
-      "examples": [
-        {
-          "given": {
-            "input": "key:KeyX"
-          },
-          "rule": "R3",
-          "then": {
-            "returns": true,
-            "state": {
-              "guardActive": true
-            }
-          },
-          "when": "checkDefense('guard')"
-        }
-      ],
-      "name": "checkDefense",
-      "reads": [],
-      "returns": {
-        "description": "ガード中ならtrue",
-        "type": "boolean"
-      },
-      "role": "ガード入力を状態に反映する",
-      "rules": [
-        "R3"
-      ],
-      "writes": [
-        "guardActive"
-      ],
-      "kind": "logic"
-    },
-    {
-      "args": [
-        {
-          "name": "dt",
-          "type": "number"
-        }
-      ],
-      "calls": [],
-      "examples": [
-        {
-          "given": {
-            "setup": {
-              "guardActive": false,
-              "playerHp": 10
-            }
-          },
-          "rule": "R4",
-          "then": {
-            "returns": {
-              "damage": 1,
-              "hit": true
-            }
-          },
-          "when": "enemyAttack(0.016)"
-        }
-      ],
-      "name": "enemyAttack",
-      "reads": [
-        "guardActive"
-      ],
-      "returns": {
-        "description": "{hit:boolean, damage:number}",
-        "type": "object"
-      },
-      "role": "相手の攻撃が当たるか判定する",
-      "rules": [
-        "R4"
-      ],
-      "writes": [],
-      "kind": "logic"
-    },
-    {
-      "args": [
-        {
-          "name": "dt",
-          "type": "number"
-        }
-      ],
-      "calls": [
-        "checkPunch",
-        "checkDefense",
-        "enemyAttack"
-      ],
-      "examples": [
-        {
-          "given": {
-            "input": "tap:left_punch_button",
-            "setup": {
-              "enemyHp": 1,
-              "gameOver": false,
-              "playerHp": 10
-            }
-          },
-          "rule": "R5",
-          "then": {
-            "returns": [
-              "punch_hit",
-              "game_over"
-            ],
-            "state": {
-              "enemyHp": 0,
-              "gameOver": true
-            }
-          },
-          "when": "update(0.016)"
-        }
-      ],
-      "name": "update",
-      "reads": [
-        "playerHp",
-        "enemyHp",
-        "gameOver"
-      ],
-      "returns": {
-        "description": "出来事リスト（例: ['punch_hit']）",
-        "type": "array"
-      },
-      "role": "部下の判定結果をHPと勝敗に反映する",
-      "rules": [
-        "R5"
-      ],
-      "writes": [
-        "playerHp",
-        "enemyHp",
-        "gameOver"
-      ],
-      "kind": "orchestrator"
-    },
-    {
-      "args": [],
-      "calls": [],
-      "examples": [
-        {
-          "given": {
-            "setup": {
-              "enemyHp": 10,
-              "gameOver": false,
-              "playerHp": 10
-            }
-          },
-          "rule": "R6",
-          "then": {
-            "returns": {
-              "draw_calls": 10
-            }
-          },
-          "when": "draw()"
-        }
-      ],
-      "name": "draw",
-      "reads": [
-        "playerHp",
-        "enemyHp",
-        "gameOver"
-      ],
-      "returns": {
-        "description": "{draw_calls:number}",
-        "type": "object"
-      },
-      "role": "画面を描画する",
-      "rules": [
-        "R6"
-      ],
-      "writes": [],
-      "kind": "draw"
-    },
-    {
-      "args": [],
-      "calls": [],
-      "examples": [
-        {
-          "given": {
-            "setup": {
-              "enemyHp": 3,
-              "gameOver": true,
-              "playerHp": 0
-            }
-          },
-          "then": {
-            "returns": {
-              "reset": true
-            },
-            "state": {
-              "enemyHp": 10,
-              "gameOver": false,
-              "playerHp": 10
-            }
-          },
-          "when": "resetGame()"
-        }
-      ],
-      "name": "resetGame",
-      "reads": [],
-      "returns": {
-        "description": "{reset:true}",
-        "type": "object"
-      },
-      "role": "初期状態に戻す",
-      "rules": [],
-      "writes": [
-        "playerHp",
-        "enemyHp",
-        "gameOver",
-        "guardActive",
-        "punchCooldown"
-      ],
-      "kind": "logic"
-    },
-    {
-      "name": "init",
-      "kind": "init",
-      "role": "初期状態を設定する",
-      "args": [],
-      "returns": {
-        "type": "object",
-        "description": "{initialized:true}"
-      },
-      "reads": [],
-      "writes": [
-        "playerHp",
-        "enemyHp",
-        "gameOver",
-        "guardActive",
-        "punchCooldown"
-      ],
-      "calls": [],
-      "rules": [],
-      "examples": [
-        {
-          "given": {
-            "setup": {
-              "playerHp": 0,
-              "enemyHp": 0,
-              "gameOver": true
-            }
-          },
-          "when": "init()",
-          "then": {
-            "returns": {
-              "initialized": true
-            },
-            "state": {
-              "playerHp": 10,
-              "enemyHp": 10,
-              "gameOver": false
-            }
-          }
-        }
+       120
       ]
+     },
+     "rule": "R1",
+     "then": {
+      "returns": true
+     },
+     "when": "punchInRange(120)"
     },
     {
-      "name": "__gameState",
-      "kind": "state_public",
-      "role": "状態を外部へ公開する",
-      "args": [],
-      "returns": {
-        "type": "object",
-        "description": "{playerHp,enemyHp,gameOver}"
-      },
-      "reads": [
-        "playerHp",
-        "enemyHp",
-        "gameOver"
-      ],
-      "writes": [],
-      "calls": [],
-      "rules": [],
-      "examples": [
-        {
-          "given": {
-            "setup": {
-              "playerHp": 10,
-              "enemyHp": 9,
-              "gameOver": false
-            }
-          },
-          "when": "__gameState()",
-          "then": {
-            "returns": {
-              "playerHp": 10,
-              "enemyHp": 9,
-              "gameOver": false
-            }
-          }
-        }
+     "given": {
+      "args": [
+       151
       ]
+     },
+     "rule": "R1",
+     "then": {
+      "returns": false
+     },
+     "when": "punchInRange(151)"
     }
-  ],
-  "hit_rules": [
-    {
-      "attacker": "player",
-      "boundary": "inclusive",
-      "dodge_effect": "相手の回避中は当たらない",
-      "function": "punchInRange",
-      "guard_effect": "相手のガード中はダメージ0",
-      "id": "H1",
-      "kind": "distance",
-      "metric": "vertical_gap",
-      "target": "opponent",
-      "threshold": 150
-    },
-    {
-      "attacker": "opponent",
-      "boundary": "inclusive",
-      "dodge_effect": "プレイヤーの回避中は当たらない",
-      "function": "enemyAttack",
-      "guard_effect": "プレイヤーのガード中はダメージ0",
-      "id": "H2",
-      "kind": "distance",
-      "metric": "vertical_gap",
-      "target": "player",
-      "threshold": 150
-    }
-  ],
-  "input_map": [
-    {
-      "action": "left_punch",
-      "area": {
-        "h": 90,
-        "w": 90,
-        "x": 30,
-        "y": 690
-      },
-      "function": "checkPunch",
-      "input": "tap:left_punch_button"
-    },
-    {
-      "action": "left_punch",
-      "function": "checkPunch",
-      "input": "key:KeyA",
-      "key": "KeyA"
-    },
-    {
-      "action": "guard",
-      "area": {
-        "h": 90,
-        "w": 90,
-        "x": 250,
-        "y": 690
-      },
-      "function": "checkDefense",
-      "input": "tap:guard_button"
-    },
-    {
-      "action": "guard",
-      "function": "checkDefense",
-      "input": "key:KeyX",
-      "key": "KeyX"
-    }
-  ],
-  "invariants": [
-    {
-      "description": "相手は常に1体存在する",
-      "id": "I1",
-      "must_not_be_empty": true,
-      "state": "enemyHp"
-    }
-  ],
-  "layout": {
-    "entities": [
-      {
-        "h": 120,
-        "name": "player",
-        "w": 60,
-        "x": 210,
-        "y": 580
-      },
-      {
-        "h": 110,
-        "name": "opponent",
-        "w": 55,
-        "x": 212,
-        "y": 350
-      }
-    ],
-    "screen": {
-      "h": 800,
-      "w": 480
-    }
+   ],
+   "kind": "hit",
+   "name": "punchInRange",
+   "reads": [],
+   "returns": {
+    "description": "射程内ならtrue",
+    "type": "boolean"
+   },
+   "role": "パンチが射程内か判定する",
+   "rules": [
+    "R1"
+   ],
+   "writes": []
   },
-  "rules": [
+  {
+   "args": [
     {
-      "description": "射程150px以内ならパンチが届く",
-      "function": "punchInRange",
-      "id": "R1"
-    },
-    {
-      "description": "タップ／Aキーで左パンチが出て当たると相手HPが減る",
-      "function": "checkPunch",
-      "id": "R2"
-    },
-    {
-      "description": "ガード中は相手の攻撃でHPが減らない",
-      "function": "checkDefense",
-      "id": "R3"
-    },
-    {
-      "description": "相手の攻撃が当たるとプレイヤーHPが減る",
-      "function": "enemyAttack",
-      "id": "R4"
-    },
-    {
-      "description": "どちらかのHPが0でゲームオーバー",
-      "function": "update",
-      "id": "R5"
-    },
-    {
-      "description": "HPゲージが画面に表示される",
-      "function": "draw",
-      "id": "R6"
+     "name": "action",
+     "type": "string"
     }
+   ],
+   "calls": [
+    "punchInRange"
+   ],
+   "examples": [
+    {
+     "given": {
+      "input": "tap:left_punch_button",
+      "setup": {
+       "enemyHp": 10,
+       "punchCooldown": 0
+      }
+     },
+     "rule": "R2",
+     "then": {
+      "returns": {
+       "damage": 1,
+       "hit": true
+      },
+      "state": {
+       "punchCooldown": 0.3
+      }
+     },
+     "when": "checkPunch('left_punch')"
+    }
+   ],
+   "kind": "logic",
+   "name": "checkPunch",
+   "reads": [
+    "punchCooldown"
+   ],
+   "returns": {
+    "description": "{hit:boolean, damage:number}",
+    "type": "object"
+   },
+   "role": "パンチ入力を命中判定に変換する",
+   "rules": [
+    "R2"
+   ],
+   "writes": [
+    "punchCooldown"
+   ]
+  },
+  {
+   "args": [
+    {
+     "name": "action",
+     "type": "string"
+    }
+   ],
+   "calls": [],
+   "examples": [
+    {
+     "given": {
+      "input": "key:KeyX"
+     },
+     "rule": "R3",
+     "then": {
+      "returns": true,
+      "state": {
+       "guardActive": true
+      }
+     },
+     "when": "checkDefense('guard')"
+    }
+   ],
+   "kind": "logic",
+   "name": "checkDefense",
+   "reads": [],
+   "returns": {
+    "description": "ガード中ならtrue",
+    "type": "boolean"
+   },
+   "role": "ガード入力を状態に反映する",
+   "rules": [
+    "R3"
+   ],
+   "writes": [
+    "guardActive"
+   ]
+  },
+  {
+   "args": [
+    {
+     "name": "dt",
+     "type": "number"
+    }
+   ],
+   "calls": [],
+   "examples": [
+    {
+     "given": {
+      "setup": {
+       "guardActive": false,
+       "playerHp": 10
+      }
+     },
+     "rule": "R4",
+     "then": {
+      "returns": {
+       "damage": 1,
+       "hit": true
+      }
+     },
+     "when": "enemyAttack(0.016)"
+    }
+   ],
+   "kind": "logic",
+   "name": "enemyAttack",
+   "reads": [
+    "guardActive"
+   ],
+   "returns": {
+    "description": "{hit:boolean, damage:number}",
+    "type": "object"
+   },
+   "role": "相手の攻撃が当たるか判定する",
+   "rules": [
+    "R4"
+   ],
+   "writes": []
+  },
+  {
+   "args": [
+    {
+     "name": "dt",
+     "type": "number"
+    }
+   ],
+   "calls": [
+    "checkPunch",
+    "checkDefense",
+    "enemyAttack"
+   ],
+   "examples": [
+    {
+     "given": {
+      "input": "tap:left_punch_button",
+      "setup": {
+       "enemyHp": 1,
+       "gameOver": false,
+       "playerHp": 10
+      }
+     },
+     "rule": "R5",
+     "then": {
+      "returns": [
+       "punch_hit",
+       "game_over"
+      ],
+      "state": {
+       "enemyHp": 0,
+       "gameOver": true
+      }
+     },
+     "when": "update(0.016)"
+    }
+   ],
+   "kind": "orchestrator",
+   "name": "update",
+   "reads": [
+    "playerHp",
+    "enemyHp",
+    "gameOver",
+    "enemyWindupTimer",
+    "enemyAttackTimer",
+    "dodgeTimer"
+   ],
+   "returns": {
+    "description": "出来事リスト（例: ['punch_hit']）",
+    "type": "array"
+   },
+   "role": "部下の判定結果をHPと勝敗に反映する",
+   "rules": [
+    "R5"
+   ],
+   "writes": [
+    "playerHp",
+    "enemyHp",
+    "gameOver",
+    "enemyWindupTimer",
+    "enemyAttackTimer",
+    "dodgeTimer"
+   ]
+  },
+  {
+   "args": [],
+   "calls": [],
+   "examples": [
+    {
+     "given": {
+      "setup": {
+       "enemyHp": 10,
+       "gameOver": false,
+       "playerHp": 10
+      }
+     },
+     "rule": "R6",
+     "then": {
+      "returns": {
+       "draw_calls": 10
+      }
+     },
+     "when": "draw()"
+    }
+   ],
+   "kind": "draw",
+   "name": "draw",
+   "reads": [
+    "playerHp",
+    "enemyHp",
+    "gameOver"
+   ],
+   "returns": {
+    "description": "{draw_calls:number}",
+    "type": "object"
+   },
+   "role": "画面を描画する",
+   "rules": [
+    "R6"
+   ],
+   "writes": []
+  },
+  {
+   "args": [],
+   "calls": [],
+   "examples": [
+    {
+     "given": {
+      "setup": {
+       "enemyHp": 3,
+       "gameOver": true,
+       "playerHp": 0
+      }
+     },
+     "then": {
+      "returns": {
+       "reset": true
+      },
+      "state": {
+       "enemyHp": 10,
+       "gameOver": false,
+       "playerHp": 10
+      }
+     },
+     "when": "resetGame()"
+    }
+   ],
+   "kind": "logic",
+   "name": "resetGame",
+   "reads": [],
+   "returns": {
+    "description": "{reset:true}",
+    "type": "object"
+   },
+   "role": "初期状態に戻す",
+   "rules": [],
+   "writes": [
+    "playerHp",
+    "enemyHp",
+    "gameOver",
+    "guardActive",
+    "punchCooldown",
+    "enemyWindupTimer",
+    "enemyAttackTimer",
+    "dodgeTimer"
+   ]
+  },
+  {
+   "args": [],
+   "calls": [],
+   "examples": [
+    {
+     "given": {
+      "setup": {
+       "enemyHp": 0,
+       "gameOver": true,
+       "playerHp": 0
+      }
+     },
+     "then": {
+      "returns": {
+       "initialized": true
+      },
+      "state": {
+       "enemyHp": 10,
+       "gameOver": false,
+       "playerHp": 10
+      }
+     },
+     "when": "init()"
+    }
+   ],
+   "kind": "init",
+   "name": "init",
+   "reads": [],
+   "returns": {
+    "description": "{initialized:true}",
+    "type": "object"
+   },
+   "role": "初期状態を設定する",
+   "rules": [],
+   "writes": [
+    "playerHp",
+    "enemyHp",
+    "gameOver",
+    "guardActive",
+    "punchCooldown",
+    "enemyWindupTimer",
+    "enemyAttackTimer",
+    "dodgeTimer"
+   ]
+  },
+  {
+   "args": [],
+   "calls": [],
+   "examples": [
+    {
+     "given": {
+      "setup": {
+       "enemyHp": 9,
+       "gameOver": false,
+       "playerHp": 10
+      }
+     },
+     "then": {
+      "returns": {
+       "enemyHp": 9,
+       "gameOver": false,
+       "playerHp": 10
+      }
+     },
+     "when": "__gameState()"
+    }
+   ],
+   "kind": "state_public",
+   "name": "__gameState",
+   "reads": [
+    "playerHp",
+    "enemyHp",
+    "gameOver"
+   ],
+   "returns": {
+    "description": "{playerHp,enemyHp,gameOver}",
+    "type": "object"
+   },
+   "role": "状態を外部へ公開する",
+   "rules": [],
+   "writes": []
+  }
+ ],
+ "hit_rules": [
+  {
+   "attacker": "player",
+   "boundary": "inclusive",
+   "damage": 1,
+   "dodge_effect": "相手の回避中は当たらない",
+   "function": "punchInRange",
+   "guard_effect": "相手のガード中はダメージ0",
+   "id": "H1",
+   "kind": "distance",
+   "metric": "vertical_gap",
+   "target": "opponent",
+   "threshold": 150
+  },
+  {
+   "attacker": "opponent",
+   "boundary": "inclusive",
+   "damage": 1,
+   "dodge_effect": "プレイヤーの回避中は当たらない",
+   "function": "enemyAttack",
+   "guard_effect": "プレイヤーのガード中はダメージ0",
+   "id": "H2",
+   "kind": "distance",
+   "metric": "vertical_gap",
+   "target": "player",
+   "threshold": 150
+  }
+ ],
+ "input_map": [
+  {
+   "action": "left_punch",
+   "area": {
+    "h": 90,
+    "w": 90,
+    "x": 30,
+    "y": 690
+   },
+   "function": "checkPunch",
+   "input": "tap:left_punch_button"
+  },
+  {
+   "action": "left_punch",
+   "area": {
+    "h": 90,
+    "w": 90,
+    "x": 30,
+    "y": 690
+   },
+   "function": "checkPunch",
+   "input": "key:KeyA",
+   "key": "KeyA"
+  },
+  {
+   "action": "guard",
+   "area": {
+    "h": 90,
+    "w": 90,
+    "x": 250,
+    "y": 690
+   },
+   "function": "checkDefense",
+   "input": "tap:guard_button"
+  },
+  {
+   "action": "guard",
+   "area": {
+    "h": 90,
+    "w": 90,
+    "x": 250,
+    "y": 690
+   },
+   "function": "checkDefense",
+   "input": "key:KeyX",
+   "key": "KeyX"
+  },
+  {
+   "action": "reset",
+   "area": {
+    "h": 90,
+    "w": 90,
+    "x": 140,
+    "y": 690
+   },
+   "function": "resetGame",
+   "input": "tap:reset_button"
+  }
+ ],
+ "invariants": [
+  {
+   "description": "相手は常に1体存在する",
+   "id": "I1",
+   "must_not_be_empty": true,
+   "state": "enemyHp"
+  }
+ ],
+ "layout": {
+  "entities": [
+   {
+    "h": 120,
+    "name": "player",
+    "w": 60,
+    "x": 210,
+    "y": 580
+   },
+   {
+    "h": 110,
+    "name": "opponent",
+    "w": 55,
+    "x": 212,
+    "y": 350
+   }
   ],
-  "schema_version": 1,
-  "state": [
-    {
-      "initial": 10,
-      "name": "playerHp",
-      "readers": [
-        "draw",
-        "update",
-        "__gameState"
-      ],
-      "type": "number",
-      "writers": [
-        "update",
-        "resetGame",
-        "init"
-      ]
-    },
-    {
-      "initial": 10,
-      "name": "enemyHp",
-      "readers": [
-        "draw",
-        "update",
-        "__gameState"
-      ],
-      "type": "number",
-      "writers": [
-        "update",
-        "resetGame",
-        "init"
-      ]
-    },
-    {
-      "initial": false,
-      "name": "gameOver",
-      "readers": [
-        "update",
-        "draw",
-        "__gameState"
-      ],
-      "type": "boolean",
-      "writers": [
-        "update",
-        "resetGame",
-        "init"
-      ],
-      "kind": "end"
-    },
-    {
-      "initial": false,
-      "name": "guardActive",
-      "readers": [
-        "enemyAttack"
-      ],
-      "type": "boolean",
-      "writers": [
-        "checkDefense",
-        "resetGame",
-        "init"
-      ]
-    },
-    {
-      "initial": 0,
-      "name": "punchCooldown",
-      "readers": [
-        "checkPunch"
-      ],
-      "type": "number",
-      "writers": [
-        "checkPunch",
-        "resetGame",
-        "init"
-      ]
-    }
-  ],
-  "timing": [
-    {
-      "name": "punch_cooldown",
-      "seconds": 0.3
-    },
-    {
-      "name": "enemy_windup",
-      "seconds": 0.6
-    },
-    {
-      "name": "enemy_attack_interval",
-      "min_seconds": 1.6,
-      "max_seconds": 2.4,
-      "random": true
-    },
-    {
-      "name": "dodge_duration",
-      "seconds": 0.35
-    }
-  ],
-  "title": "フィクスチャ（ボクシング題材・最小正常例）",
-  "transitions": [
-    {
-      "condition": "playerHp<=0 または enemyHp<=0",
-      "from": "playing",
-      "function": "update",
-      "id": "T1",
-      "kind": "terminal",
-      "to": "gameOver"
-    },
-    {
-      "condition": "タップでリセット",
-      "from": "gameOver",
-      "function": "resetGame",
-      "id": "T2",
-      "kind": "reset",
-      "to": "playing"
-    }
-  ]
+  "screen": {
+   "h": 800,
+   "w": 480
+  }
+ },
+ "loop": {
+  "caller": "frame_loop",
+  "draw": "draw",
+  "update": "update"
+ },
+ "rules": [
+  {
+   "description": "射程150px以内ならパンチが届く",
+   "function": "punchInRange",
+   "id": "R1"
+  },
+  {
+   "description": "タップ／Aキーで左パンチが出て当たると相手HPが減る",
+   "function": "checkPunch",
+   "id": "R2"
+  },
+  {
+   "description": "ガード中は相手の攻撃でHPが減らない",
+   "function": "checkDefense",
+   "id": "R3"
+  },
+  {
+   "description": "相手の攻撃が当たるとプレイヤーHPが減る",
+   "function": "enemyAttack",
+   "id": "R4"
+  },
+  {
+   "description": "どちらかのHPが0でゲームオーバー",
+   "function": "update",
+   "id": "R5"
+  },
+  {
+   "description": "HPゲージが画面に表示される",
+   "function": "draw",
+   "id": "R6"
+  }
+ ],
+ "schema_version": 1,
+ "state": [
+  {
+   "initial": 10,
+   "name": "playerHp",
+   "readers": [
+    "draw",
+    "update",
+    "__gameState"
+   ],
+   "role": "hp",
+   "type": "number",
+   "writers": [
+    "update",
+    "resetGame",
+    "init"
+   ]
+  },
+  {
+   "initial": 10,
+   "name": "enemyHp",
+   "readers": [
+    "draw",
+    "update",
+    "__gameState"
+   ],
+   "role": "hp",
+   "type": "number",
+   "writers": [
+    "update",
+    "resetGame",
+    "init"
+   ]
+  },
+  {
+   "initial": false,
+   "kind": "end",
+   "name": "gameOver",
+   "readers": [
+    "update",
+    "draw",
+    "__gameState"
+   ],
+   "role": "flag",
+   "type": "boolean",
+   "writers": [
+    "update",
+    "resetGame",
+    "init"
+   ]
+  },
+  {
+   "initial": false,
+   "name": "guardActive",
+   "readers": [
+    "enemyAttack"
+   ],
+   "role": "flag",
+   "type": "boolean",
+   "writers": [
+    "checkDefense",
+    "resetGame",
+    "init"
+   ]
+  },
+  {
+   "initial": 0,
+   "name": "punchCooldown",
+   "readers": [
+    "checkPunch"
+   ],
+   "role": "timer",
+   "type": "number",
+   "writers": [
+    "checkPunch",
+    "resetGame",
+    "init"
+   ]
+  },
+  {
+   "initial": 0,
+   "name": "enemyWindupTimer",
+   "readers": [
+    "update"
+   ],
+   "role": "timer",
+   "type": "number",
+   "writers": [
+    "update",
+    "resetGame",
+    "init"
+   ]
+  },
+  {
+   "initial": 0,
+   "name": "enemyAttackTimer",
+   "readers": [
+    "update"
+   ],
+   "role": "timer",
+   "type": "number",
+   "writers": [
+    "update",
+    "resetGame",
+    "init"
+   ]
+  },
+  {
+   "initial": 0,
+   "name": "dodgeTimer",
+   "readers": [
+    "update"
+   ],
+   "role": "timer",
+   "type": "number",
+   "writers": [
+    "update",
+    "resetGame",
+    "init"
+   ]
+  }
+ ],
+ "target_device": "smartphone",
+ "timing": [
+  {
+   "name": "punch_cooldown",
+   "seconds": 0.3,
+   "timer_state": "punchCooldown"
+  },
+  {
+   "name": "enemy_windup",
+   "seconds": 0.6,
+   "timer_state": "enemyWindupTimer"
+  },
+  {
+   "max_seconds": 2.4,
+   "min_seconds": 1.6,
+   "name": "enemy_attack_interval",
+   "random": true,
+   "timer_state": "enemyAttackTimer"
+  },
+  {
+   "name": "dodge_duration",
+   "seconds": 0.35,
+   "timer_state": "dodgeTimer"
+  }
+ ],
+ "title": "フィクスチャ（ボクシング題材・最小正常例）",
+ "transitions": [
+  {
+   "condition": "playerHp<=0 または enemyHp<=0",
+   "from": "playing",
+   "function": "update",
+   "id": "T1",
+   "kind": "terminal",
+   "to": "gameOver"
+  },
+  {
+   "condition": "タップでリセット",
+   "from": "gameOver",
+   "function": "resetGame",
+   "id": "T2",
+   "input": "tap:reset_button",
+   "kind": "reset",
+   "to": "playing"
+  }
+ ]
 }
